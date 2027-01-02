@@ -10,10 +10,8 @@ export function reviewEnvironment(route, source = process.env) {
     requireEnvironment(typeof source[credentialEnv] === 'string' && source[credentialEnv].length > 0, `missing route credential variable ${credentialEnv}`);
     let target = 'OPENAI_API_KEY';
     if (engine === 'claude') target = credentialEnv === 'ANTHROPIC_API_KEY' ? 'ANTHROPIC_API_KEY' : 'ANTHROPIC_AUTH_TOKEN';
-    if (engine === 'kimi') target = 'KIMI_API_KEY';
-    if (engine === 'pi') target = { openai: 'OPENAI_API_KEY', xai: 'XAI_API_KEY', google: 'GEMINI_API_KEY', minimax: 'MINIMAX_API_KEY' }[provider.id];
     requireEnvironment(target, 'unsupported provider credential mapping'); env[target] = source[credentialEnv];
   }
-  if (provider.endpoint) env[engine === 'claude' ? 'ANTHROPIC_BASE_URL' : engine === 'kimi' ? 'KIMI_BASE_URL' : 'OPENAI_BASE_URL'] = provider.endpoint;
+  if (provider.endpoint) env[engine === 'claude' ? 'ANTHROPIC_BASE_URL' : 'OPENAI_BASE_URL'] = provider.endpoint;
   return env;
 }

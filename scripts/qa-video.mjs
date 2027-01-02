@@ -5,8 +5,6 @@ import { spawnSync } from 'node:child_process';
 // A recipe records `cast` or `webm` next to the main MP4; the simulator writes the MP4 itself.
 // ffmpeg and ffprobe, one package, check every main video.
 const TOOLS = { cast: ['agg', 'ffmpeg', 'ffprobe'], webm: ['ffmpeg', 'ffprobe'], mp4: ['ffmpeg', 'ffprobe'] };
-export const RECORDINGS = Object.keys(TOOLS);
-export const recordingBeside = (mainVideo, format) => mainVideo.replace(/\.mp4$/, `.${format}`);
 
 // Called before a pass opens: opening clears the previous confirmation.
 export function requireVideoTools(format) {

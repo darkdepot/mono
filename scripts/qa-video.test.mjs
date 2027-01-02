@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { checkQaVideo, convertQaVideo, recordingBeside, requireVideoTools } from './qa-video.mjs';
+import { checkQaVideo, convertQaVideo, requireVideoTools } from './qa-video.mjs';
 
 function scratch(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-video-test-'));
@@ -23,11 +23,6 @@ function withFakePath(t, dir, tools) {
   t.after(() => { process.env.PATH = prevPath; });
   return bin;
 }
-
-test('recordingBeside maps mp4 path to cast or webm recording', () => {
-  assert.equal(recordingBeside('/tmp/qa/main.mp4', 'cast'), '/tmp/qa/main.cast');
-  assert.equal(recordingBeside('/tmp/qa/main.mp4', 'webm'), '/tmp/qa/main.webm');
-});
 
 test('convertQaVideo converts webm and cast to mp4, reuses identical path, and cleans up on converter error', t => {
   const dir = scratch(t);

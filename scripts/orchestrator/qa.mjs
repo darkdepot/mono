@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { atomicJson, canonical, digest, readJson, isMain, withLockSync, commandFlags, allowedFlags } from '../runtime.mjs';
 import path from 'node:path';
-import { parseRisk, stricterRisk, recordedRisk, qaRecipeDigest, closePolish } from '../qa-gate.mjs';
+import { parseRisk, stricterRisk, recordedRisk, closePolish } from '../qa-gate.mjs';
 import { readGateConfig } from '../settings.mjs';
 import { acceptScreenRemark, acceptedScreenRemarks, addRemarks, polishRemarks, screenRoundStatus } from '../qa-remarks.mjs';
 import { checkWorkbenchState } from '../workbench.mjs';
@@ -327,7 +327,7 @@ export function sleepCheck({ from, to = new Date().toISOString(), journal = read
   return { sleep: null, source: 'journal', reason: 'power journal unavailable on this host' };
 }
 
-const LOCAL_COMMANDS = new Set(['release-scope', 'video', 'screen-compare', 'sleep-check', 'digest']);
+const LOCAL_COMMANDS = new Set(['release-scope', 'video', 'screen-compare', 'sleep-check']);
 
 export async function runQaCli(argvInput = process.argv.slice(2)) {
   try {
@@ -347,8 +347,7 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       ' | live-run --root <root> --issue <KEY> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
       ' | polish-remarks --root <root> --sources <file: [{issue, head}]> [--noise-only true]' +
       ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA> --repo <owner/name> [--qa <json|file>] [--remarks <json|file>]' +
-      ' | sleep-check --from <ISO> [--to <ISO>]' +
-      ' | digest --config <file>';
+      ' | sleep-check --from <ISO> [--to <ISO>]';
 
     if (command === 'copy') {
       allowedFlags(args, ['root', 'issue', 'head', 'base', 'mode', 'scope', 'launch-id', 'source', 'name', 'version', 'session']);
@@ -369,10 +368,6 @@ export async function runQaCli(argvInput = process.argv.slice(2)) {
       allowedFlags(args, ['from', 'to']);
       if (!args.from || !args.to) throw new Error(`${usage}\nmissing --from or --to`);
       console.log(JSON.stringify({ mainVideo: convertQaVideo(args) }));
-    } else if (command === 'digest') {
-      allowedFlags(args, ['config']);
-      if (!args.config) throw new Error(`${usage}\nmissing --config`);
-      console.log(JSON.stringify({ recipeDigest: qaRecipeDigest(readGateConfig(args.config)) }));
     } else if (command === 'release-scope') {
       allowedFlags(args, ['root', 'repo', 'from', 'to', 'risks']);
       for (const key of ['root', 'repo', 'from', 'to']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);

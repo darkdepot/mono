@@ -4,17 +4,15 @@
 // in local time with its UTC offset. Only the types Sleep, Wake and DarkWake count; «Wake Requests», «WakeDetails»,
 // «Assertions» and the summary lines are other types. A Sleep line inside the pass is sleep, whatever its reason
 // ('Clamshell Sleep', 'Maintenance Sleep', 'Idle Sleep', also «Entering DarkWake state due to 'Clamshell Sleep'»):
-// the machine left full wake. Without a readable journal the fallback is a gap of more than 10 minutes between
-// adjacent steps after which the stand does not answer; a long step that succeeded is not sleep.
+// the machine left full wake.
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import { elapsed } from "./timing.mjs";
 
-export const SLEEP_GAP_MS = 10 * 60 * 1000;
-export const SLEEP_JUMP_THRESHOLD_MS = 5_000;
+const SLEEP_JUMP_THRESHOLD_MS = 5_000;
 export const KERNEL_SLEEP_MARGIN_MS = 60_000;
-export const OPEN_SLEEP_REFRESH_MS = 15_000;
-export const FAILED_POWER_REFRESH_MS = 30_000;
+const OPEN_SLEEP_REFRESH_MS = 15_000;
+const FAILED_POWER_REFRESH_MS = 30_000;
 const KERNEL_CHECK_COOLDOWN_MS = 1_000;
 const LINE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2}) (.*)$/;
 const TYPES = ["Sleep", "Wake", "DarkWake", "Start"];
@@ -238,219 +236,13 @@ export function powerEvents(options = {}) {
   return events;
 }
 
-// Reusable throttle for awake-clock polling loops (delivery-state.mjs, gate.mjs):
-// avoids calling power() on every poll after wake while awake time is still short of limitMs.
-// Only advances nextFetchAtMs after actually reading the journal so an open Sleep without Wake
-// is re-read at least every openSleepRefreshMs (15s) instead of drifting forever.
-export function createAwakeDeadlineChecker({
-  limitMs,
-  power = powerEvents,
-  openSleepRefreshMs = OPEN_SLEEP_REFRESH_MS,
-} = {}) {
-  let cachedEvents = undefined;
-  let nextFetchAtMs = -Infinity;
-  const readPower = (fromMs, force = false) => (power === powerEvents ? powerEvents({ sinceMs: fromMs, force }) : power());
-  return {
-    check(fromMs, currentMs) {
-      const wallElapsed = Math.max(0, currentMs - fromMs);
-      if (wallElapsed < limitMs) {
-        return {
-          reached: false,
-          remainingMs: limitMs - wallElapsed,
-          awake: { ms: wallElapsed, text: elapsed(fromMs, currentMs, wallElapsed) },
-          events: null,
-        };
-      }
-      let fetched = false;
-      if (cachedEvents === undefined || currentMs >= nextFetchAtMs) {
-        const refreshingOpenSleep = Array.isArray(cachedEvents) && hasOpenSleep(cachedEvents, currentMs);
-        cachedEvents = readPower(fromMs, refreshingOpenSleep);
-        fetched = true;
-      }
-      const awake = awakeWindow(fromMs, currentMs, cachedEvents);
-      const remainingMs = limitMs - awake.ms;
-      if (remainingMs <= 0) {
-        nextFetchAtMs = -Infinity;
-        return { reached: true, remainingMs: 0, awake, events: cachedEvents };
-      }
-      if (fetched) {
-        const nowOpen = Array.isArray(cachedEvents) && hasOpenSleep(cachedEvents, currentMs);
-        const nextWait = nowOpen ? openSleepRefreshMs : remainingMs;
-        nextFetchAtMs = currentMs + Math.max(1, nextWait);
-      }
-      return { reached: false, remainingMs, awake, events: cachedEvents };
-    },
-    reset() {
-      cachedEvents = undefined;
-      nextFetchAtMs = -Infinity;
-    },
-  };
-}
-
-// Per-watcher power-log cache: reuses valid non-open-sleep journals between ticks without
-// pinning pmset errors (null) forever — failed reads retry after failedRefreshMs (30s).
-export function createPowerEventCache({
-  power = powerEvents,
-  kernelStamp = kernelSleepTimestamps,
-  openSleepRefreshMs = OPEN_SLEEP_REFRESH_MS,
-  failedRefreshMs = FAILED_POWER_REFRESH_MS,
-  kernelMarginMs = KERNEL_SLEEP_MARGIN_MS,
-} = {}) {
-  let cachedEvents = undefined;
-  let fetchedAtMs = -Infinity;
-  let lastKernelStamp = undefined;
-  return {
-    setKernelStamp(stamp) {
-      lastKernelStamp = stamp;
-    },
-    getKernelStamp() {
-      return lastKernelStamp;
-    },
-    invalidate() {
-      cachedEvents = undefined;
-      fetchedAtMs = -Infinity;
-    },
-    get({ sinceMs = null, nowMs = Date.now(), monoMs = monotonicMs(), sleepSuspected = false } = {}) {
-      if (!sleepSuspected && Array.isArray(cachedEvents)) {
-        if (!hasOpenSleep(cachedEvents, nowMs)) return cachedEvents;
-        if (Math.abs(nowMs - fetchedAtMs) < openSleepRefreshMs) return cachedEvents;
-      }
-      if (!sleepSuspected && cachedEvents === null && Math.abs(nowMs - fetchedAtMs) < failedRefreshMs) {
-        return null;
-      }
-      if (!sleepSuspected && cachedEvents === undefined && Number.isFinite(sinceMs)) {
-        if (lastKernelStamp === undefined) lastKernelStamp = kernelStamp();
-        if (lastKernelStamp !== null &&
-            lastKernelStamp.wakeMs >= lastKernelStamp.sleepMs &&
-            lastKernelStamp.sleepMs <= sinceMs - kernelMarginMs &&
-            lastKernelStamp.wakeMs <= sinceMs - kernelMarginMs) {
-          return [];
-        }
-      }
-      const force = sleepSuspected || cachedEvents === null || (Array.isArray(cachedEvents) && hasOpenSleep(cachedEvents, nowMs));
-      const events = power === powerEvents
-        ? powerEvents({ force, sinceMs: null, nowMs, monoMs })
-        : power({ force, sinceMs: null, nowMs, monoMs });
-      cachedEvents = events;
-      fetchedAtMs = nowMs;
-      return events;
-    },
-  };
-}
-
 export function awakeWindow(from, to, events) {
   const ms = Math.max(0, to - from - (events ? sleepDuration(events, from, to) : 0));
   return { ms, text: elapsed(from, to, ms) + (events === null ? " (сон не учтён: журнал питания недоступен)" : "") };
 }
 
-// Completed sleep episodes [{ sleepAt, wakeAt, durationMs, reason, darkWakes, wakeType }]
-// whose wake falls in [from, to]. DarkWake stays inside the open sleep episode; Wake or
-// post-reboot Start closes it.
-export function sleepEpisodes(events, from = -Infinity, to = Infinity) {
-  if (!Array.isArray(events) || events.length === 0) return [];
-  const start = from === -Infinity ? -Infinity : time(from);
-  const end = to === Infinity ? Infinity : time(to);
-  const episodes = [];
-  let open = null;
-  for (const event of events) {
-    if (event.type === "Sleep") {
-      if (open === null) {
-        open = { sleepAt: event.at, reason: event.reason ?? null, darkWakes: 0 };
-      } else if (!open.reason && event.reason) {
-        open.reason = event.reason;
-      }
-    } else if (event.type === "DarkWake" && open !== null) {
-      open.darkWakes += 1;
-    } else if ((event.type === "Wake" || event.type === "Start") && open !== null) {
-      const wakeAt = event.at;
-      if (wakeAt >= start && wakeAt <= end) {
-        episodes.push({
-          sleepAt: open.sleepAt,
-          wakeAt,
-          durationMs: Math.max(0, wakeAt - open.sleepAt),
-          reason: open.reason,
-          darkWakes: open.darkWakes,
-          wakeType: event.type,
-        });
-      }
-      open = null;
-    }
-  }
-  return episodes;
-}
-
-// Parse `pmset -g batt` into { source, percent, state, onAc, charging, text } or null.
-export function parsePmsetBatt(text) {
-  const raw = String(text ?? "");
-  const source = /Now drawing from '([^']+)'/.exec(raw)?.[1] ?? null;
-  const battLine = raw.split(/\r?\n/).find(line => /InternalBattery/i.test(line)) ?? null;
-  if (!source && !battLine) return null;
-  const percentMatch = battLine ? /(\d{1,3})%/.exec(battLine) : null;
-  const percent = percentMatch ? Number(percentMatch[1]) : null;
-  let state = null;
-  if (battLine) {
-    const parts = battLine.split(";").map(p => p.trim()).filter(Boolean);
-    if (parts.length >= 2) {
-      const second = parts[1].replace(/\s+present:\s*(?:true|false).*$/i, "").trim();
-      const third = parts[2] && !/remaining|no estimate|\(no estimate\)/i.test(parts[2])
-        ? parts[2].replace(/\s+present:\s*(?:true|false).*$/i, "").trim()
-        : null;
-      state = third ? `${second}; ${third}` : second;
-    }
-  }
-  const onAc = source === "AC Power";
-  const charging = state !== null
-    ? /^(charging|charged|finishing charge)\b/i.test(state)
-    : onAc;
-  const detailParts = [];
-  if (percent !== null) detailParts.push(`${percent}%`);
-  if (source) detailParts.push(source);
-  if (state) detailParts.push(state);
-  return {
-    source,
-    percent,
-    state,
-    onAc,
-    charging,
-    text: detailParts.join(", ") || "unknown",
-  };
-}
-
-export function readPmsetBatt(run = spawnSync) {
-  if (run === spawnSync && process.env.MONO_BATTERY_FILE) {
-    try {
-      const text = fs.readFileSync(process.env.MONO_BATTERY_FILE, "utf8");
-      return text.length > 0 ? text : null;
-    } catch {
-      return null;
-    }
-  }
-  if (process.platform !== "darwin") return null;
-  const result = run("pmset", ["-g", "batt"], { encoding: "utf8", timeout: 10_000 });
-  return result?.status === 0 && !result.error && typeof result.stdout === "string" && result.stdout.length > 0 ? result.stdout : null;
-}
-
-export function batteryStatus(run = spawnSync) {
-  const text = readPmsetBatt(run);
-  return text === null ? null : parsePmsetBatt(text);
-}
-
-// Fallback without a journal: adjacent steps more than 10 minutes apart where the step after the gap found the
-// stand not answering. Steps: [{at, stand: "ok" | "failed"}] in order.
-export function sleepByGap(steps, gapMs = SLEEP_GAP_MS) {
-  for (let n = 1; n < steps.length; n++) {
-    const gap = time(steps[n].at) - time(steps[n - 1].at);
-    if (gap > gapMs && steps[n].stand === "failed") return { from: steps[n - 1].at, to: steps[n].at, gapMs: gap };
-  }
-  return null;
-}
-
-// {sleep: true, source: "pmset", at, reason} | {sleep: true, source: "gap", ...} | {sleep: false, source}.
-export function detectSleep({ journal, steps = [], from, to }) {
-  if (typeof journal === "string") {
-    const event = sleepInJournal(parsePmsetLog(journal), from, to);
-    return event ? { sleep: true, source: "pmset", at: new Date(event.at).toISOString(), reason: event.reason } : { sleep: false, source: "pmset" };
-  }
-  const gap = sleepByGap(steps);
-  return gap ? { sleep: true, source: "gap", ...gap } : { sleep: false, source: "gap" };
+// {sleep: true, source: "pmset", at, reason} | {sleep: false, source: "pmset"}.
+export function detectSleep({ journal, from, to }) {
+  const event = sleepInJournal(parsePmsetLog(journal), from, to);
+  return event ? { sleep: true, source: "pmset", at: new Date(event.at).toISOString(), reason: event.reason } : { sleep: false, source: "pmset" };
 }
