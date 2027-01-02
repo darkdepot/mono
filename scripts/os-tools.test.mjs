@@ -928,16 +928,18 @@ test("temp-HOME end-to-end: install, update, and ordinary commands work under DE
   const home = path.join(tmp, "home");
   const customBin = path.join(tmp, "bin");
   const nodeOnlyBin = path.join(tmp, "node-only");
+  const agentOnlyBin = path.join(tmp, "agent-only");
   const isolatedTmp = path.join(tmp, "isolated-tmp");
   const repo = path.join(tmp, "repo");
   const product = path.join(tmp, "product");
-  for (const d of [home, customBin, nodeOnlyBin, isolatedTmp, repo, product]) {
+  for (const d of [home, customBin, nodeOnlyBin, agentOnlyBin, isolatedTmp, repo, product]) {
     fs.mkdirSync(d, { recursive: true });
   }
 
   // Working git NOT from /usr/bin, and a separate dir containing ONLY node (even when node & git share a prefix).
   fs.symlinkSync(realGit, path.join(customBin, "git"));
   fs.symlinkSync(process.execPath, path.join(nodeOnlyBin, "node"));
+  fs.writeFileSync(path.join(agentOnlyBin, "claude"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   const envWithGit = {
     ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_"))),
     HOME: home,
@@ -1013,10 +1015,24 @@ test("temp-HOME end-to-end: install, update, and ordinary commands work under DE
     assert.equal(pubOut.reason, MISSING_GIT_MESSAGE);
     assert.doesNotMatch(pubNoGit.stderr, /xcrun:/i);
 
-    // pack-install.mjs without --repo creates temp mono-pack-repo-*; must clean it up when git is missing.
-    const instNoGit = spawnSync(process.execPath, [
+    // pack-install.mjs without agents and without git reports missing agent first.
+    const instNoAgentNoGit = spawnSync(process.execPath, [
       path.join(REPO_ROOT, "scripts/pack-install.mjs"), "--tag", "v1.1.0",
     ], { env: envNoGit, encoding: "utf8" });
+    assert.notEqual(instNoAgentNoGit.status, 0);
+    const instNoAgentOut = JSON.parse(instNoAgentNoGit.stdout.trim());
+    assert.match(instNoAgentOut.reason, /не найден ни один агент/i);
+    assert.doesNotMatch(instNoAgentNoGit.stderr, /xcrun:/i);
+
+    // pack-install.mjs with an installed agent but without working git creates temp mono-pack-repo-*;
+    // must report missing git and remove mono-pack-repo-*.
+    const envAgentNoGit = {
+      ...envNoGit,
+      PATH: `${agentOnlyBin}:${nodeOnlyBin}:/usr/bin:/bin`,
+    };
+    const instNoGit = spawnSync(process.execPath, [
+      path.join(REPO_ROOT, "scripts/pack-install.mjs"), "--tag", "v1.1.0",
+    ], { env: envAgentNoGit, encoding: "utf8" });
     assert.notEqual(instNoGit.status, 0);
     const instOut = JSON.parse(instNoGit.stdout.trim());
     assert.equal(instOut.reason, MISSING_GIT_MESSAGE);
