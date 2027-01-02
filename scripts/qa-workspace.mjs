@@ -57,6 +57,18 @@ const ensureWorkspaceSubdirs = workspace => {
   return dirs;
 };
 
+const isEmptyDir = dir => { try { return fs.readdirSync(dir).length === 0; } catch { return false; } };
+
+function removeWorkspaceDir(target) {
+  for (const entry of fs.readdirSync(target)) {
+    if (entry === WORKSPACE_MARKER_FILE) continue;
+    fs.rmSync(path.join(target, entry), { recursive: true, force: true });
+  }
+  const markerFile = path.join(target, WORKSPACE_MARKER_FILE);
+  if (hasEntry(markerFile)) fs.unlinkSync(markerFile);
+  fs.rmdirSync(target);
+}
+
 function readWorkspaceMarker(target) {
   const markerFile = path.join(target, WORKSPACE_MARKER_FILE);
   const st = safeLstat(markerFile);
@@ -232,10 +244,10 @@ function verifyWorkspaceState(file, { realRoot, issue, head, scope, launchId, tr
   if (!hasEntry(target)) return { status: 'absent', path: target, data: checked.data };
   if (!isOwnedCanonicalDir(target)) return { status: 'foreign', path: target, reason: 'not a real canonical directory of current user' };
   if (checked.data.marker !== undefined) {
-    if (readWorkspaceMarker(target) !== checked.data.marker) {
+    if (readWorkspaceMarker(target) !== checked.data.marker && !isEmptyDir(target)) {
       return { status: 'foreign', path: target, reason: 'workspace marker mismatch' };
     }
-  } else if (!hasLegacyMonoProof(realRoot, target, { issue, head, launchId })) {
+  } else if (!hasLegacyMonoProof(realRoot, target, { issue, head, launchId }) && !isEmptyDir(target)) {
     return { status: 'foreign', path: target, reason: 'legacy workspace lacks Mono copy proof' };
   }
   return { status: 'ok', path: target, data: checked.data };
@@ -250,6 +262,9 @@ export function ensureQaWorkspace({ root, issue, head, scope = 'task', launchId 
     if (existing.status === 'invalid') throw new Error(`QA workspace: ${existing.reason}`);
     if (existing.status === 'ok') {
       ensureWorkspaceSubdirs(existing.path);
+      if (existing.data.marker && readWorkspaceMarker(existing.path) !== existing.data.marker) {
+        writeWorkspaceMarker(existing.path, existing.data.marker);
+      }
       const nextCheckout = checkout === undefined ? undefined : (typeof checkout === 'string' && path.isAbsolute(checkout) ? checkout : null);
       if (nextCheckout !== undefined && (existing.data.checkout ?? null) !== nextCheckout) {
         recordQaWorkspace({
@@ -478,7 +493,7 @@ export function cleanQaWorkspace({ root, issue, head, scope, launchId, trigger, 
     if (finalCheck.status !== 'ok' || finalCheck.path !== target) {
       return keep(finalCheck.reason ?? 'workspace changed before remove', { path: target });
     }
-    try { fs.rmSync(target, { recursive: true, force: true }); } catch (e) { return keep(`remove failed: ${oneLine(e)}`, { path: target }); }
+    try { removeWorkspaceDir(target); } catch (e) { return keep(`remove failed: ${oneLine(e)}`, { path: target }); }
     if (hasEntry(target)) return keep('workspace still exists after remove', { path: target });
     const err = safeUnlink(file);
     return err ? keep(`record unlink failed: ${err}`, { path: target, ...stats }) : record({ path: target, action: 'remove', reason: 'qa workspace', ...stats });

@@ -556,3 +556,94 @@ test('MONO-1534: qa.mjs copy records caller checkout only for same repo or match
   assert.equal(fs.existsSync(nonGitOut.workspace), true, 'non-git stand must survive when --source disappears');
   assert.equal(fs.existsSync(diffOut.workspace), true, 'different-origin stand must survive when --source disappears');
 });
+
+test('MONO-1534: qa.mjs clean interrupted by SIGKILL mid-delete or leaving an empty dir succeeds on repeat clean', async t => {
+  const f = makeFixture(t);
+  const res = f.copy();
+  assert.equal(res.status, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  fs.writeFileSync(path.join(out.tmp, 'leftover.bin'), 'data');
+
+  // Interrupt clean mid-delete via SIGKILL: if rmSync targets workspace as a whole, .mono-qa-workspace can be lost
+  // before siblings; with content-first deletion, the marker survives while child entries are removed.
+  const hook = path.join(f.scratch, 'kill-mid-clean.mjs');
+  fs.writeFileSync(hook, `import fs from 'node:fs';
+import path from 'node:path';
+const target = ${JSON.stringify(out.workspace)};
+const origRm = fs.rmSync;
+fs.rmSync = (p, opts) => {
+  if (p === target) {
+    origRm(path.join(target, '.mono-qa-workspace'), { force: true });
+    process.kill(process.pid, 'SIGKILL');
+  }
+  if (path.dirname(p) === target) {
+    origRm(p, opts);
+    process.kill(process.pid, 'SIGKILL');
+  }
+  return origRm(p, opts);
+};
+`);
+  const child = spawn(process.execPath, ['--import', hook, QA_CLI, 'clean', ...f.commonArgs, '--launch-id', f.launchId], {
+    stdio: 'ignore', env: f.env,
+  });
+  assert.deepEqual(await once(child, 'close'), [null, 'SIGKILL']);
+  assert.equal(fs.existsSync(out.workspace), true, 'stand must still exist after SIGKILL mid-delete');
+
+  // Repeat clean must recognize the stand and remove it completely.
+  const repeat = f.cli(['clean', ...f.commonArgs, '--launch-id', f.launchId]);
+  assert.equal(repeat.status, 0, repeat.stderr);
+  assert.equal(JSON.parse(repeat.stdout).removed, 1, 'repeat clean after SIGKILL mid-delete must remove stand');
+  assert.equal(fs.existsSync(out.workspace), false);
+  assert.equal(fs.existsSync(workspaceRecordFile(f.root, f.issue, f.head, f.launchId)), false);
+  assert.equal(fs.existsSync(out.evidence), true);
+
+  // If interrupted right after unlinking the marker so only an empty directory remains, repeat clean removes it too.
+  const emptyId = randomUUID();
+  const emptyOut = JSON.parse(f.cli(['copy', '--root', f.root, '--issue', 'EMPTY-1', '--head', f.head, '--base', f.base, '--launch-id', emptyId, '--source', f.repo], { cwd: f.repo }).stdout);
+  for (const entry of fs.readdirSync(emptyOut.workspace)) fs.rmSync(path.join(emptyOut.workspace, entry), { recursive: true, force: true });
+  assert.deepEqual(fs.readdirSync(emptyOut.workspace), []);
+  const cleanEmpty = f.cli(['clean', '--root', f.root, '--issue', 'EMPTY-1', '--head', f.head, '--launch-id', emptyId]);
+  assert.equal(cleanEmpty.status, 0, cleanEmpty.stderr);
+  assert.equal(JSON.parse(cleanEmpty.stdout).removed, 1, 'empty recorded stand without marker must be removed');
+  assert.equal(fs.existsSync(emptyOut.workspace), false);
+});
+
+test('MONO-1534: qa.mjs clean hitting ENOTEMPTY on first pass preserves marker and succeeds on second pass', t => {
+  const f = makeFixture(t);
+  const res = f.copy();
+  assert.equal(res.status, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  fs.writeFileSync(path.join(out.tmp, 'growing.log'), 'bytes');
+
+  const hook = path.join(f.scratch, 'enotempty-clean.mjs');
+  fs.writeFileSync(hook, `import fs from 'node:fs';
+import path from 'node:path';
+const target = ${JSON.stringify(out.workspace)};
+const origRm = fs.rmSync;
+fs.rmSync = (p, opts) => {
+  if (p === target) {
+    origRm(path.join(target, '.mono-qa-workspace'), { force: true });
+    throw Object.assign(new Error('ENOTEMPTY: directory not empty'), { code: 'ENOTEMPTY' });
+  }
+  if (path.dirname(p) === target) {
+    throw Object.assign(new Error('ENOTEMPTY: directory not empty'), { code: 'ENOTEMPTY' });
+  }
+  return origRm(p, opts);
+};
+`);
+  const first = spawnSync(process.execPath, ['--import', hook, QA_CLI, 'clean', ...f.commonArgs, '--launch-id', f.launchId], {
+    encoding: 'utf8', env: f.env,
+  });
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(JSON.parse(first.stdout).kept, 1);
+  assert.equal(JSON.parse(first.stdout).removed, 0);
+  assert.equal(fs.existsSync(out.workspace), true);
+  assert.ok(readCleanup(f.root).some(r => r.launchId === f.launchId && r.action === 'keep' && /ENOTEMPTY/.test(r.reason)));
+
+  const second = f.cli(['clean', ...f.commonArgs, '--launch-id', f.launchId]);
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(JSON.parse(second.stdout).removed, 1, 'second clean after ENOTEMPTY must remove stand');
+  assert.equal(fs.existsSync(out.workspace), false);
+  assert.equal(fs.existsSync(workspaceRecordFile(f.root, f.issue, f.head, f.launchId)), false);
+  assert.equal(fs.existsSync(out.evidence), true);
+});
