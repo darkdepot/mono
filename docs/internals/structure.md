@@ -8,8 +8,7 @@ sources:
   - README.md
   - HANDBOOK.md#documentation-map
   - skills/discovery/SKILL.md
-  - references/artifact-contracts.md
-  - references/contracts/prd.md
+  - references/artifact-rules.md
   - templates/prd.md
 ---
 
@@ -26,7 +25,7 @@ sources:
 | Файл | Что в нём |
 | --- | --- |
 | [`skills/discovery/SKILL.md`](../../skills/discovery/SKILL.md) | Как обсудить варианты и согласовать решение. |
-| [`references/contracts/prd.md`](../../references/contracts/prd.md) | Какие условия должен выполнить документ. |
+| [`references/artifact-rules.md`](../../references/artifact-rules.md) | Общие правила оформления записей в Linear. |
 | [`templates/prd.md`](../../templates/prd.md) | Как расположить требования и примеры. |
 
 [Референсы](../reference/references.md)

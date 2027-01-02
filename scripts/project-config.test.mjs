@@ -748,3 +748,135 @@ test('MONO-1483: legacy Capy config keys are accepted and have no effect on effe
     assert.deepEqual(loaded.effective, baseline.effective);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('legacy markdown/JSON config migration, --clean, vendored skill rejection, and field checks', (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-workflow-project-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const runCfg = (...args) => spawnSync(process.execPath, ['scripts/project-config.mjs', ...args], { encoding: 'utf8' });
+
+  fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Fixture Project\n');
+  fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
+  fs.writeFileSync(
+    path.join(repo, '.agents', 'linear-workflow.config.md'),
+    `# Linear Workflow Consumer Config
+
+- Consumer: Fixture
+- Linear team: Fixture
+- Linear-facing Project, PRD, Tech Spec, Issue, and comment language: Russian
+- Repo docs and code comments language: English
+- Autoreview helper: Required installed \`autoreview\` skill/helper in the agent runtime.
+- Artifact roots: docs/discovery, docs/reviews
+- Implementation workflow: compound-engineering:ce-work
+- Ship workflow: gstack ship
+- Documentation workflow: None
+- Review feedback workflow: compound-engineering:ce-resolve-pr-feedback
+- Deploy workflow: legacy deploy command
+`,
+  );
+  fs.mkdirSync(path.join(repo, '.agents', 'skills', 'linear-review'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.agents', 'skills', 'linear-review', 'SKILL.md'), 'legacy\n');
+  fs.mkdirSync(path.join(repo, '.claude', 'skills', 'linear-review'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.claude', 'skills', 'linear-review', 'SKILL.md'), 'legacy\n');
+  fs.writeFileSync(path.join(repo, '.agents', 'linear-workflow-check.mjs'), 'legacy\n');
+  fs.writeFileSync(path.join(repo, '.agents', 'linear-workflow.lock.json'), '{}\n');
+  fs.mkdirSync(path.join(repo, '.github', 'workflows'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.github', 'workflows', 'update-linear-workflow.yml'), 'legacy\n');
+  fs.writeFileSync(path.join(repo, '.github', 'workflows', 'update-linear-agent-workflow.yml'), 'legacy\n');
+
+  assert.equal(runCfg('--repo', repo, '--write', '--clean').status, 0);
+  const configPath = path.join(repo, '.agents', 'mono.config.json');
+  assert.ok(fs.existsSync(configPath));
+  const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.equal(config.projectName, 'Fixture');
+  assert.equal(config.linearTeam, 'Fixture');
+  assert.deepEqual(config.artifactRoots, ['docs/discovery', 'docs/reviews']);
+  assert.equal(config.workflows.ship, 'gstack ship');
+  assert.equal(config.workflows.deploy, 'legacy deploy command');
+
+  for (const removed of [
+    '.agents/linear-workflow.config.md',
+    '.agents/linear-workflow-check.mjs',
+    '.agents/linear-workflow.lock.json',
+    '.agents/skills/linear-review',
+    '.claude/skills/linear-review',
+    '.github/workflows/update-linear-workflow.yml',
+    '.github/workflows/update-linear-agent-workflow.yml',
+  ]) {
+    assert.equal(fs.existsSync(path.join(repo, removed)), false, `${removed} must be cleaned`);
+  }
+
+  for (const lane of [{ enabled: true, ownerPrincipal: 'user_abc123' }, { enabled: true }, { enabled: false }, { enabled: 'false' }, { enabled: true, ownerPrincipal: '  ' }]) {
+    config.issueOnlyLane = lane;
+    fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+    const res = runCfg('--repo', repo, '--check');
+    assert.equal(res.status, 0, res.stderr);
+    assert.doesNotMatch(res.stdout, /issueOnlyLane/);
+  }
+  delete config.issueOnlyLane;
+
+  config.workflows.qa = 'gstack qa-only';
+  config.qaAuth = 'cookie-import';
+  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+  assert.equal(runCfg('--repo', repo, '--check').status, 0);
+
+  config.qaAuth = 'shared-password';
+  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+  const badQaAuth = runCfg('--repo', repo, '--check');
+  assert.equal(badQaAuth.status, 1);
+  assert.match(badQaAuth.stderr, /qaAuth/);
+
+  config.qaAuth = 'owner-session';
+  config.orchestration = { ...(config.orchestration || {}), workerAudience: 'gpt-5' };
+  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+  const badAudience = runCfg('--repo', repo, '--check');
+  assert.equal(badAudience.status, 1);
+  assert.match(badAudience.stderr, /workerAudience/);
+
+  config.orchestration.workerAudience = 'claude-5';
+  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+  assert.equal(runCfg('--repo', repo, '--check').status, 0);
+  delete config.orchestration.workerAudience;
+
+  config.workflows.qa = 42;
+  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+  const badQaWorkflow = runCfg('--repo', repo, '--check');
+  assert.equal(badQaWorkflow.status, 1);
+  assert.match(badQaWorkflow.stderr, /workflows\.qa/);
+
+  delete config.workflows.qa;
+  delete config.qaAuth;
+  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+  assert.equal(runCfg('--repo', repo, '--check').status, 0);
+
+  fs.mkdirSync(path.join(repo, '.agents', 'skills', 'mono-idea'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.agents', 'skills', 'mono-idea', 'SKILL.md'), 'legacy\n');
+  const vendored = runCfg('--repo', repo, '--check');
+  assert.equal(vendored.status, 1);
+  assert.match(vendored.stderr, /Legacy Mono workflow project install file must be removed/);
+  assert.equal(runCfg('--repo', repo, '--clean', '--check').status, 0);
+
+  const jsonMigrationRepo = path.join(repo, 'previous-json-project');
+  fs.mkdirSync(path.join(jsonMigrationRepo, '.agents'), { recursive: true });
+  const previousJsonConfig = {
+    schemaVersion: 1,
+    projectName: 'Previous JSON Fixture',
+    linearTeam: 'Mono',
+    languages: { linear: 'Russian', repo: 'English' },
+    artifactRoots: ['plans'],
+    workflows: { implementation: null, ship: 'gstack ship', documentation: null, reviewFeedback: null, deploy: 'legacy deploy command' },
+    prerequisites: { autoreviewHelper: true },
+    deployApproval: 'risky-only',
+  };
+  fs.writeFileSync(
+    path.join(jsonMigrationRepo, '.agents', 'linear-workflow.config.json'),
+    `${JSON.stringify(previousJsonConfig, null, 2)}\n`,
+  );
+  const refuseCleanOnly = runCfg('--repo', jsonMigrationRepo, '--clean', '--check');
+  assert.equal(refuseCleanOnly.status, 1);
+  assert.match(refuseCleanOnly.stderr, /Refusing to clean the only project config/);
+  assert.ok(fs.existsSync(path.join(jsonMigrationRepo, '.agents', 'linear-workflow.config.json')));
+  assert.equal(runCfg('--repo', jsonMigrationRepo, '--write', '--clean', '--check').status, 0);
+  const migrated = JSON.parse(fs.readFileSync(path.join(jsonMigrationRepo, '.agents', 'mono.config.json'), 'utf8'));
+  assert.equal(migrated.projectName, previousJsonConfig.projectName);
+  assert.equal(fs.existsSync(path.join(jsonMigrationRepo, '.agents', 'linear-workflow.config.json')), false);
+});

@@ -194,7 +194,7 @@ node scripts/settings-show.mjs --repo /path/to/product
 | Выбрать модели для ролей | [Политика моделей](references/model-policy.md) |
 | Посмотреть правила владельца и полный справочник | [Правила владельца](HANDBOOK.md#owner-rules), [Справочник](HANDBOOK.md) |
 | Узнать, что сделать при переходе на новый выпуск | [Обновление](UPGRADING.md) |
-| Узнать, что должно быть в документе Linear | [Договоры артефактов](references/artifact-contracts.md) |
+| Узнать, что должно быть в документе Linear | [Правила артефактов](references/artifact-rules.md), [шаблоны](templates/) |
 | Посмотреть, что изменилось в выпуске | [Журнал изменений](CHANGELOG.md), [выпуски](https://github.com/darkdepot/mono/releases) |
 
 ## Статус

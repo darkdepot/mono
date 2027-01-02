@@ -37,12 +37,12 @@ function scratch(t) {
   write(root, "skills/idea/SKILL.md", "idea\n");
   write(root, "skills/research/SKILL.md", "research\n");
   write(root, "references/lifecycle.md", "lifecycle\n");
-  write(root, "references/contracts/prd.md", "prd\n");
+  write(root, "references/nested/guide.md", "guide\n");
   write(root, "templates/prd.md", "prd\n");
   write(root, "templates/hook.sh", "hook\n");
   write(root, "docs/README.md", page({ section: "", order: 0, sources: ["README.md"], body: "В Mono <!-- count:skills -->2<!-- /count --> скилла. [Скиллы](reference/skills.md)" }));
   write(root, "docs/reference/skills.md", page({ section: "Справка", order: 1, sources: ["README.md"], body: "[`idea`](../../skills/idea/SKILL.md) [`research`](../../skills/research/SKILL.md)" }));
-  write(root, "docs/reference/references.md", page({ section: "Справка", order: 2, sources: ["README.md"], body: "[`lifecycle.md`](../../references/lifecycle.md) [`contracts/prd.md`](../../references/contracts/prd.md)" }));
+  write(root, "docs/reference/references.md", page({ section: "Справка", order: 2, sources: ["README.md"], body: "[`lifecycle.md`](../../references/lifecycle.md) [`nested/guide.md`](../../references/nested/guide.md)" }));
   write(root, "docs/reference/templates.md", page({ section: "Справка", order: 3, sources: ["README.md"], body: "[`prd.md`](../../templates/prd.md) [`hook.sh`](../../templates/hook.sh)" }));
   stamp(root);
   return root;

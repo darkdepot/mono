@@ -202,7 +202,7 @@ test('MONO-1168: wave-cost parses dispatch.mjs DISPATCHED/AUTO-MERGED ledger lin
     fs.mkdirSync(path.join(root, 'reports'));
     const packFiles = [
       path.join(root, '.mono-agent-workflow/releases/e53aa8a4a50334ba2397b40b0019869909a31802/skills/delivery/SKILL.md'),
-      path.join(root, '.mono-agent-workflow/releases/e53aa8a4a50334ba2397b40b0019869909a31802/references/contracts/project.md'),
+      path.join(root, '.mono-agent-workflow/releases/e53aa8a4a50334ba2397b40b0019869909a31802/references/artifact-rules.md'),
       path.join(root, '.claude/plugins/cache/mono-marketplace/mono/0.86.0/skills/ship/SKILL.md'),
       path.join(root, '.codex/plugins/cache/mono-marketplace/mono/0.86.0/templates/issue.md'),
       path.join(root, '.gemini/config/plugins/mono/references/lifecycle.md'),
@@ -377,4 +377,56 @@ test('legacy-worker-logs sums resumed Claude turns, normalizes caches, and keeps
   const wave = JSON.parse(output.slice(0, output.lastIndexOf('\nЦена волны')));
   assert.equal(wave.worker.usage.input_tokens, 20);
   assert.equal(wave.worker.usage_status, 'measured');
+});
+
+test('orchestrator transcript turn mentioning multiple issues is not attributed to either issue', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wave-cost-multi-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'logs'));
+  for (const issue of ['MONO-999', 'MONO-1000']) {
+    fs.writeFileSync(
+      path.join(root, `logs/${issue}-mono-deliver-a1.jsonl`),
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 10 } }) + '\n',
+    );
+  }
+  const transcript = path.join(root, 'orchestrator.jsonl');
+  const lines = [
+    { type: 'turn.started' },
+    { type: 'item.completed', item: { type: 'agent_message', text: 'Check MONO-999 status' } },
+    { type: 'turn.completed', usage: { input_tokens: 20, cached_input_tokens: 5, cache_write_input_tokens: 0, output_tokens: 3, reasoning_output_tokens: 1 } },
+    { type: 'turn.started' },
+    { type: 'item.completed', item: { type: 'agent_message', text: 'Ignore MONO-9999' } },
+    { type: 'turn.completed', usage: { input_tokens: 1000, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 100, reasoning_output_tokens: 10 } },
+  ];
+  fs.writeFileSync(transcript, lines.map((e) => JSON.stringify(e)).join('\n') + '\n');
+
+  const cleanOut = execFileSync(
+    process.execPath,
+    ['scripts/wave-cost.mjs', 'MONO-999', '--root', root, '--orchestrator-transcript', transcript],
+    { encoding: 'utf8' },
+  );
+  const clean = JSON.parse(cleanOut.slice(0, cleanOut.lastIndexOf('\nЦена волны')));
+  assert.equal(clean.orchestrator.usage.usage.input_tokens, 20);
+  assert.equal(clean.orchestrator.usage.turns, 1);
+
+  fs.appendFileSync(
+    transcript,
+    [
+      { type: 'turn.started' },
+      { type: 'item.completed', item: { type: 'agent_message', text: 'Compare MONO-999 with MONO-1000' } },
+      { type: 'turn.completed', usage: { input_tokens: 500, cached_input_tokens: 100, cache_write_input_tokens: 0, output_tokens: 50, reasoning_output_tokens: 10 } },
+    ].map((e) => JSON.stringify(e)).join('\n') + '\n',
+  );
+
+  for (const issue of ['MONO-999', 'MONO-1000']) {
+    const out = execFileSync(
+      process.execPath,
+      ['scripts/wave-cost.mjs', issue, '--root', root, '--orchestrator-transcript', transcript],
+      { encoding: 'utf8' },
+    );
+    const parsed = JSON.parse(out.slice(0, out.lastIndexOf('\nЦена волны')));
+    const line = out.slice(out.lastIndexOf('\nЦена волны') + 1).trim();
+    assert.match(String(parsed.orchestrator.usage), /^unavailable: orchestrator transcript has a multi-Issue turn/);
+    assert.match(line, /оркестратор н\/д \(ход затрагивает несколько задач\)/);
+  }
 });

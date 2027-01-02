@@ -710,3 +710,42 @@ test('MONO-1467 p2: short Claude names on Antigravity are rejected identically a
     setProfile(null);
   }
 });
+
+test('idea-helper and scout host defaults and overrides stay isolated from unrelated roles', () => {
+  const allRoles = Object.keys(defaults.models.roles);
+  for (const host of ['claude-code', 'codex']) {
+    const family = host === 'claude-code' ? 'claude' : 'gpt';
+    const expectedEngine = host === 'claude-code' ? 'claude' : 'codex';
+    const options = { packRoot: OWN, host };
+    const baseline = Object.fromEntries(allRoles.map(role => {
+      const { fingerprint, ...route } = resolveRole(role, {}, options);
+      return [role, route];
+    }));
+
+    const helper = resolveRole('idea-helper', {}, options);
+    assert.equal(helper.model, defaults.models.roles['idea-helper'][family].model);
+    assert.equal(helper.engine, expectedEngine);
+    assert.equal(helper.effort, defaults.models.roles['idea-helper'][family].effort);
+    const helperCfg = { models: { roles: { 'idea-helper': { model: `${family}-fixture-idea`, effort: 'medium' } } } };
+    const helperOverride = resolveRole('idea-helper', helperCfg, options);
+    assert.equal(helperOverride.model, `${family}-fixture-idea`);
+    assert.equal(helperOverride.effort, 'medium');
+    assert.equal(helperOverride.engine, expectedEngine);
+    for (const role of allRoles.filter(r => r !== 'idea-helper')) {
+      const { fingerprint, ...route } = resolveRole(role, helperCfg, options);
+      assert.deepEqual(route, baseline[role], `idea-helper override must not perturb ${role}`);
+    }
+
+    const scout = resolveRole('scout', {}, options);
+    assert.equal(scout.model, defaults.models.roles.scout[family].model);
+    assert.equal(scout.effort, defaults.models.roles.scout[family].effort);
+    const scoutCfg = { models: { roles: { scout: { model: `${family}-fixture-scout`, effort: 'low' } } } };
+    const scoutOverride = resolveRole('scout', scoutCfg, options);
+    assert.equal(scoutOverride.model, `${family}-fixture-scout`);
+    assert.equal(scoutOverride.effort, 'low');
+    for (const role of allRoles.filter(r => r !== 'scout')) {
+      const { fingerprint, ...route } = resolveRole(role, scoutCfg, options);
+      assert.deepEqual(route, baseline[role], `scout override must not perturb ${role}`);
+    }
+  }
+});

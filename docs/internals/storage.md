@@ -8,7 +8,7 @@ sources:
   - HANDBOOK.md#project-config
   - references/brief.md
   - references/lifecycle.md
-  - references/artifact-contracts.md
+  - references/artifact-rules.md
 ---
 
 ## Проект в Linear

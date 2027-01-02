@@ -105,13 +105,12 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
     }
   }
   for (const [step, count, files] of [["agent-launch", 4, 2], ["delivery-runtime", 8, 13],
-    ["skills", 5, 11], ["idea-gates", 3, 8], ["pack-install", 25, 1], ["sim-seats", 3, 1],
-    ["validate-workflow", 3, 1]]) {
+    ["skills", 5, 11], ["idea-gates", 3, 8], ["pack-install", 25, 1], ["sim-seats", 3, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
     assert.ok(group.every(unit => unit.files === files));
   }
-  for (const id of ["login-preflight", "skills-continuation", "model-routes", "orphan-guard", "decision-storage", "validate-plugin"]) {
+  for (const id of ["login-preflight", "skills-continuation", "model-routes", "orphan-guard", "decision-storage", "validate-plugin", "validate-workflow", "validate-workflow-test"]) {
     assert.ok(ci.units.some((unit) => unit.id === id), `expected ${id} in plan`);
   }
   assert.equal(ci.units.some((unit) => unit.id === "other-tests"), false, "every repo script test is assigned explicitly or to workbench");
@@ -501,19 +500,18 @@ fi
 exit 0
 `, { mode: 0o700 });
 
-  // 1. Local without Blood and without MONO_BIN: runs ordinary docs tests, marks bin/mono AND docs-check-test SKIP + ok:false, and --rerun-failed re-runs all three.
+  // 1. Local without Blood and without MONO_BIN: runs ordinary docs tests, marks bin/mono AND docs-check-test SKIP + ok:false, and --rerun-failed re-runs both.
   const localReport = path.join(scratch, "local-no-blood.json");
   const localNoBlood = spawnSync(process.execPath, [verify, "--scope", "docs-only", "--report", localReport], { cwd: scratch, env: baseEnv, encoding: "utf8" });
   assert.equal(localNoBlood.status, 1, localNoBlood.stdout + localNoBlood.stderr);
-  assert.match(localNoBlood.stdout, /SKIP bin\/mono docs-check \(skipped: blood compiler not found and MONO_BIN is not set\)/);
   assert.match(localNoBlood.stdout, /SKIP bin\/mono read-budget \(skipped: blood compiler not found and MONO_BIN is not set\)/);
   assert.match(localNoBlood.stdout, /SKIP node --test docs check \(.*ordinary tests passed, native parity skipped/);
-  assert.match(localNoBlood.stdout, /Verification incomplete:.*3 skipped/);
+  assert.match(localNoBlood.stdout, /Verification incomplete:.*2 skipped/);
   assert.doesNotMatch(localNoBlood.stdout, /Verification passed/);
   assert.match(fs.readFileSync(nodeCallsLog, "utf8"), /docs-check\.test\.mjs/, "ordinary docs tests must still execute when Blood is missing");
 
   const parsedLocal = JSON.parse(fs.readFileSync(localReport, "utf8"));
-  for (const id of ["docs-check", "read-budget", "docs-check-test"]) {
+  for (const id of ["read-budget", "docs-check-test"]) {
     const u = parsedLocal.units.find((entry) => entry.id === id);
     assert.equal(u.ok, false, `${id} must not be ok:true when native checks are skipped`);
   }
@@ -528,17 +526,16 @@ exit 0
   assert.match(ordFail.stdout, /FAIL node --test docs check/);
   assert.match(ordFail.stdout, /ordinary docs test failed/);
 
-  // Adding MONO_BIN and running --rerun-failed must re-run all 3 skipped checks (docs-check, read-budget, docs-check-test).
+  // Adding MONO_BIN and running --rerun-failed must re-run both skipped checks (read-budget, docs-check-test).
   const rerun = spawnSync(process.execPath, [verify, "--scope", "docs-only", "--rerun-failed", localReport], {
     cwd: scratch,
     env: { ...baseEnv, MONO_BIN: env.MONO_BIN },
     encoding: "utf8",
   });
   assert.equal(rerun.status, 0, rerun.stdout + rerun.stderr);
-  assert.match(rerun.stdout, /PASS bin\/mono docs-check/);
   assert.match(rerun.stdout, /PASS bin\/mono read-budget/);
   assert.match(rerun.stdout, /PASS node --test docs check/);
-  assert.match(rerun.stdout, /Verification passed \(3 checks, failed checks only\)\./);
+  assert.match(rerun.stdout, /Verification passed \(2 checks, failed checks only\)\./);
 
   // 2. CI / --machine without Blood and without MONO_BIN (even without CI=true): fails bin/mono AND requires native parity.
   const ciReport = path.join(scratch, "ci-no-blood.json");
@@ -548,11 +545,10 @@ exit 0
     encoding: "utf8",
   });
   assert.equal(ciNoBlood.status, 1, ciNoBlood.stdout + ciNoBlood.stderr);
-  assert.match(ciNoBlood.stdout, /FAIL bin\/mono docs-check \(blood compiler not found and MONO_BIN is not set \(required in CI\)\)/);
   assert.match(ciNoBlood.stdout, /FAIL bin\/mono read-budget \(blood compiler not found and MONO_BIN is not set \(required in CI\)\)/);
   assert.match(ciNoBlood.stdout, /FAIL node --test docs check/);
   const parsedReport = JSON.parse(fs.readFileSync(ciReport, "utf8"));
-  for (const id of ["docs-check", "read-budget", "docs-check-test"]) {
+  for (const id of ["read-budget", "docs-check-test"]) {
     assert.equal(parsedReport.units.find((u) => u.id === id).ok, false, `CI must mark ${id} failed`);
   }
 
@@ -580,7 +576,6 @@ chmod 0755 "$out"
   fs.writeFileSync(nodeCallsLog, "");
   const warmRun = spawnSync(process.execPath, [verify, "--scope", "docs-only"], { cwd: scratch, env: warmEnv, encoding: "utf8" });
   assert.equal(warmRun.status, 0, warmRun.stdout + warmRun.stderr);
-  assert.match(warmRun.stdout, /PASS bin\/mono docs-check/);
   assert.match(warmRun.stdout, /PASS bin\/mono read-budget/);
   assert.match(fs.readFileSync(nodeCallsLog, "utf8"), /req=1 args=.*mono-docs-check-parity\.test\.mjs/, "verify must set MONO_REQUIRE_NATIVE_PARITY=1 when Blood is available");
   const buildCount = fs.readFileSync(buildLog, "utf8").trim().split("\n").filter(Boolean).length;
@@ -604,13 +599,12 @@ chmod 0755 "$out"
     encoding: "utf8",
   });
   assert.equal(brokenRun.status, 1, brokenRun.stdout + brokenRun.stderr);
-  assert.match(brokenRun.stdout, /SKIP bin\/mono docs-check/);
   assert.match(brokenRun.stdout, /SKIP bin\/mono read-budget/);
   assert.match(brokenRun.stdout, /SKIP node --test docs check/);
-  assert.match(brokenRun.stdout, /Verification incomplete:.*3 skipped/);
+  assert.match(brokenRun.stdout, /Verification incomplete:.*2 skipped/);
   assert.doesNotMatch(brokenRun.stdout, /Verification passed/);
   const parsedBroken = JSON.parse(fs.readFileSync(brokenReport, "utf8"));
-  for (const id of ["docs-check", "read-budget", "docs-check-test"]) {
+  for (const id of ["read-budget", "docs-check-test"]) {
     assert.equal(parsedBroken.units.find((entry) => entry.id === id).ok, false, `broken Blood must not mark ${id} ok:true`);
   }
 });
@@ -655,7 +649,7 @@ exit 0
   const docsPlan = JSON.parse(docsRun("--list", "--machines", "1", "--pr-scope").stdout);
   assert.equal(docsPlan.scope, "docs-only");
   assert.deepEqual(docsPlan.units.map((u) => u.id).sort(), [
-    "docs-check", "docs-check-test", "lint-artifacts", "prose-check",
+    "docs-check-test", "prose-check",
     "read-budget", "release-notes", "validate-workflow-fast", "whitespace", "wiki-sync",
   ]);
   // Explicit --scope overrides without re-inspecting git diff and conflicts with --pr-scope.
@@ -861,10 +855,9 @@ test("local verification scales jobs with performance cores and memory and bound
   assert.ok(packCall && !packCall.includes("--test-concurrency="), packCall);
 });
 
-test("a validate-workflow shard runs its own part and never starts more validators", (t) => {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-validator-shard-"));
+test("validate-workflow runs directly without spawning child validators", (t) => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-validator-nospawn-"));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  // Replaces spawn, so a regression is reported instead of flooding the machine.
   const stub = path.join(scratch, "stub.mjs");
   fs.writeFileSync(stub, `import cp from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
@@ -872,10 +865,7 @@ cp.spawn = (cmd, args) => { console.log("SPAWN " + args.join(" ")); process.exit
 syncBuiltinESMExports();
 `);
   const validator = fileURLToPath(new URL("./validate-workflow.mjs", import.meta.url));
-  // The last of 1000 parts holds no section, so the run ends at once.
-  const env = { ...process.env, MONO_TEST_SHARD: "1000/1000" };
-  for (const key of ["CI", "MONO_VERIFY_JOBS", "MONO_SECTION_TIMINGS", "MONO_TEST_SHARD_REPORT"]) delete env[key];
-  const result = spawnSync(process.execPath, ["--import", stub, validator, "--full"], { cwd: path.dirname(path.dirname(validator)), env, encoding: "utf8" });
+  const result = spawnSync(process.execPath, ["--import", stub, validator, "--full"], { cwd: path.dirname(path.dirname(validator)), encoding: "utf8" });
   assert.doesNotMatch(result.stdout, /SPAWN/);
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });

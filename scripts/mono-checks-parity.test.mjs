@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { DELIVERY_SKILLS, DEPLOY_READ_BUDGET_MAX_BYTES, READ_BUDGET_MAX_BYTES } from './read-budget.mjs';
+import { DELIVERY_SKILLS } from './read-budget.mjs';
 import { checkPlugin } from './validate-plugin.mjs';
 
 // System OS/JSON parser error texts (e.g. ENOENT, JSON.parse) are host-specific; parity compares exit code, stream, our prefix, and target path.
@@ -64,17 +64,6 @@ function assertReadBudgetParity(args, root = REPO_ROOT) {
   return { nodeRes, binRes };
 }
 
-test('native read-budget ceilings stay synchronized with scripts/read-budget.mjs', () => {
-  const src = fs.readFileSync(path.join(REPO_ROOT, 'native/mono_cli/read_budget.blood'), 'utf8');
-  const parseConst = (name) => {
-    const m = src.match(new RegExp(`pub\\s+const\\s+${name}\\s*:\\s*u64\\s*=\\s*([0-9_]+)u64`));
-    assert.ok(m, `missing ${name} constant in native/mono_cli/read_budget.blood`);
-    return Number(m[1].replaceAll('_', ''));
-  };
-  assert.equal(parseConst('READ_BUDGET_MAX_BYTES'), READ_BUDGET_MAX_BYTES);
-  assert.equal(parseConst('DEPLOY_READ_BUDGET_MAX_BYTES'), DEPLOY_READ_BUDGET_MAX_BYTES);
-});
-
 test('read-budget and validate-plugin match Node byte-for-byte on the current repository', (t) => {
   if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   for (const args of [
@@ -105,7 +94,7 @@ test('read-budget and validate-plugin match Node byte-for-byte on the current re
   }
 });
 
-test('read-budget parity on ceiling boundaries, ledger.md, missing inputs, symlink escape, and errors', (t) => {
+test('read-budget parity on diagnostic output, ledger.md, missing inputs, symlink escape, and errors', (t) => {
   if (!nativeEnv.bin) return t.skip(nativeEnv.skipReason);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-rb-parity-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -115,26 +104,22 @@ test('read-budget parity on ceiling boundaries, ledger.md, missing inputs, symli
   write(pack, 'skills/deploy/SKILL.md', 'Read now:\n1. `<pack-root>/references/deploy-pad.md`\n');
   fs.mkdirSync(path.join(pack, 'references'), { recursive: true });
   fs.symlinkSync(path.join(dir, 'outside.md'), path.join(pack, 'references/escape.md'));
-  const skillBytes = DELIVERY_SKILLS.reduce((n, s) => n + fs.statSync(path.join(pack, `skills/${s}/SKILL.md`)).size, 0);
-  const deploySkillBytes = fs.statSync(path.join(pack, 'skills/deploy/SKILL.md')).size;
 
-  write(pack, 'AGENTS.md', 'a'.repeat(READ_BUDGET_MAX_BYTES - skillBytes));
-  write(pack, 'references/deploy-pad.md', 'd'.repeat(DEPLOY_READ_BUDGET_MAX_BYTES - deploySkillBytes));
-  assertReadBudgetParity(['--advisory'], pack);
-  const passJson = JSON.parse(assertReadBudgetParity(['--json'], pack).binRes.stdout);
-  assert.equal(passJson.within_ceiling, true);
-  assert.equal(passJson.ceiling_bytes, READ_BUDGET_MAX_BYTES);
-  assert.equal(JSON.parse(assertReadBudgetParity(['--skill', 'deploy', '--json'], pack).binRes.stdout).within_ceiling, true);
-
-  write(pack, 'AGENTS.md', 'a'.repeat(READ_BUDGET_MAX_BYTES - skillBytes + 1));
-  write(pack, 'references/deploy-pad.md', 'd'.repeat(DEPLOY_READ_BUDGET_MAX_BYTES - deploySkillBytes + 1));
-  const warnRun = assertReadBudgetParity(['--advisory'], pack);
-  assert.equal(warnRun.binRes.status, 0);
-  assert.match(warnRun.binRes.stdout, /Read budget: .*WARNING/);
-  assert.match(warnRun.binRes.stdout, /Deploy: .*WARNING/);
-  assert.match(warnRun.binRes.stderr, /reading input escapes root: references\/escape\.md/);
-  assert.match(warnRun.binRes.stderr, /reading input escapes corpus: \.\.\/\.\.\/\.\.\/corpus-escape\.md/);
-  assert.doesNotMatch(warnRun.binRes.stderr, /ledger\.md/);
+  write(pack, 'AGENTS.md', 'a'.repeat(4096));
+  write(pack, 'references/deploy-pad.md', 'd'.repeat(2048));
+  const diagRun = assertReadBudgetParity(['--advisory'], pack);
+  assert.equal(diagRun.binRes.status, 0);
+  assert.match(diagRun.binRes.stdout, /^Read budget: \d+ bytes \/ ~[\d.]+ tokens; 4 files$/m);
+  assert.match(diagRun.binRes.stdout, /^Deploy: \d+ bytes \/ ~[\d.]+ tokens; 2 files$/m);
+  assert.doesNotMatch(diagRun.binRes.stdout, /WARNING|ceiling/);
+  assert.match(diagRun.binRes.stderr, /reading input escapes root: references\/escape\.md/);
+  assert.match(diagRun.binRes.stderr, /reading input escapes corpus: \.\.\/\.\.\/\.\.\/corpus-escape\.md/);
+  assert.doesNotMatch(diagRun.binRes.stderr, /ledger\.md/);
+  const diagJson = JSON.parse(assertReadBudgetParity(['--json'], pack).binRes.stdout);
+  assert.equal(Object.hasOwn(diagJson, 'ceiling_bytes'), false);
+  assert.equal(Object.hasOwn(diagJson, 'within_ceiling'), false);
+  assert.ok(diagJson.bytes > 4096);
+  assertReadBudgetParity(['--skill', 'deploy', '--json'], pack);
   assertReadBudgetParity(['--mandatory'], pack);
   assertReadBudgetParity(['--skill', 'deploy', '--mandatory', '--json'], pack);
   for (const bad of [['--skill', 'INVALID'], ['--root'], ['--unknown']]) assertReadBudgetParity(bad, pack);
@@ -187,9 +172,9 @@ test('validate-plugin parity on manifests, decoupled semver, root plugin.json, l
   };
   write(pack, 'VERSION', '0.32.0\n');
   for (const tool of ['claude', 'codex']) write(pack, `.${tool}-plugin/plugin.json`, JSON.stringify({ name: 'mono', version: '1.0.0', skills: './skills/' }));
-  write(pack, 'skills/idea/SKILL.md', 'Прочитай сразу: `references/examples.md`.\n`<корень>/references/contracts/project.md`\n`<pack-root>/scripts/gate.mjs`\n');
+  write(pack, 'skills/idea/SKILL.md', 'Прочитай сразу: `references/examples.md`.\n`<корень>/references/artifact-rules.md`\n`<pack-root>/scripts/gate.mjs`\n');
   write(pack, 'skills/idea/references/examples.md', '# Examples\n');
-  write(pack, 'references/contracts/project.md', '# Contract\n');
+  write(pack, 'references/artifact-rules.md', '# Rules\n');
   write(pack, 'scripts/gate.mjs', '');
   checkBoth();
 
