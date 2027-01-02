@@ -1,0 +1,45 @@
+namespace mono_cli
+
+priv const ROLE_USAGE: str = "role requires --role ROLE [--host claude-code|codex|antigravity] [--config FILE]"
+
+pub fn cmd_settings_role(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { mono_kit.CmdError } {
+    let role_opt: Option<str> = .None
+    let host = "codex"
+    let config_opt: Option<str> = .None
+    let pack_root_opt: Option<str> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let key = args[i]
+        if key == "--help" || key == "-h" {
+            mono_kit.write_out_line("Usage: mono settings role --role ROLE [--host claude-code|codex|antigravity] [--config FILE]")?
+            return
+        }
+        if !key.starts_with("--") || i + 1u64 >= args.len() {
+            fail mono_kit.err("invalid argument $key")
+        }
+        let val = args[i + 1u64]
+        match key {
+            "--role" => { role_opt = .Some(val.clone()) },
+            "--host" => { host = val.clone() },
+            "--config" => { config_opt = .Some(val.clone()) },
+            "--pack-root" => { pack_root_opt = .Some(val.clone()) },
+            _ => (),
+        }
+        i = i + 2u64
+    }
+    let .Some(role) = role_opt else { fail mono_kit.err(ROLE_USAGE) }
+    if role.is_empty() || !mono_settings.str_in(host, mono_settings.CHAT_HOSTS) {
+        fail mono_kit.err(ROLE_USAGE)
+    }
+    let merged = match config_opt {
+        .Some(file) => {
+            let abs_file = mono_kit.resolve_abs(file)?
+            let (_, _, m) = mono_settings.read_merged_config(abs_file)?
+            m
+        },
+        .None => mono_settings.empty_obj(),
+    }
+    let pack_root = mono_settings.resolve_pack_root(pack_root_opt)?
+    let route = mono_settings.role_route(role, merged, pack_root, host)?
+    mono_kit.write_out_line(route.to_json().encode())?
+}

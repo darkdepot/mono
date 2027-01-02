@@ -276,7 +276,7 @@ const steps = [
   { id: "validate-plugin", weight: 1, label: "bin/mono validate-plugin", cmd: "bin/mono", cmdArgs: ["validate-plugin"] },
   // docs-check runs manually during wiki sync; keep its unit and native parity tests in verify.
   { id: "docs-check-test", weight: 1, label: "node --test docs check", cmd: "node", cmdArgs: ["--test", "scripts/docs-check.test.mjs", "scripts/mono-docs-check-parity.test.mjs"] },
-  { id: "mono-checks-parity", weight: 1, label: "node --test native read-budget and validate-plugin parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-checks-parity.test.mjs"] },
+  { id: "mono-checks-parity", weight: 2, label: "node --test native read-budget, validate-plugin and settings parity", cmd: "node", cmdArgs: ["--test", "scripts/mono-checks-parity.test.mjs", "scripts/mono-settings-parity.test.mjs"] },
   { id: "bin-mono", weight: 2, label: "node --test POSIX bin/mono launcher", cmd: "node", cmdArgs: ["--test", "scripts/bin-mono.test.mjs"] },
   { id: "settings", weight: 8, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/project-labels.test.mjs", "scripts/design-tool.test.mjs"] },
   { id: "agent-launch", weight: [21, 12, 9, 13], shards: 4, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },

@@ -1,0 +1,55 @@
+namespace mono_cli
+
+priv struct SubDispatcher {
+    parent: str,
+    target: Option<str>,
+    sub_args: Vec<str>,
+    entries: Vec<(str, str)>,
+    matched: bool,
+}
+
+priv fn SubDispatcher.new(parent: str, args: Vec<str>) -> SubDispatcher {
+    if args.is_empty() {
+        return SubDispatcher { parent: parent.clone(), target: .None, sub_args: [], entries: [], matched: false }
+    }
+    let sub: Vec<str> = []
+    for i in 1u64..args.len() { sub.push(args[i].clone()) }
+    SubDispatcher { parent: parent.clone(), target: .Some(args[0u64].clone()), sub_args: move sub, entries: [], matched: false }
+}
+
+priv fn SubDispatcher.cmd(mut d: SubDispatcher, name: str, help: str, run: Vec<str> -> () fails E) fails E {
+    d.entries.push((name.clone(), help.clone()))
+    if !d.matched && d.target == .Some(name.clone()) {
+        d.matched = true
+        run(d.sub_args.clone())?
+    }
+}
+
+priv fn format_sub_help(parent: str, entries: Vec<(str, str)>) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("Usage: mono $parent <subcommand> [args...]\n\nSubcommands:\n")
+    for i in 0u64..entries.len() {
+        out.push_str("  ${entries[i].0}")
+        let pad = if entries[i].0.len() < 12u64 { 12u64 - entries[i].0.len() } else { 2u64 }
+        for _ in 0u64..pad { out.push_str(" ") }
+        out.push_str("${entries[i].1}\n")
+    }
+    out.finish()
+}
+
+priv fn SubDispatcher.finish(d: SubDispatcher) needs { std.sys.Stdio } fails { mono_kit.CmdError } {
+    if d.matched { return }
+    let .Some(sub) = d.target else {
+        fail mono_kit.usage_err("mono ${d.parent}: missing subcommand (run `mono ${d.parent} --help` for usage)")
+    }
+    match sub {
+        "--help" | "-h" | "help" => mono_kit.write_out(format_sub_help(d.parent, d.entries))?,
+        _ => fail mono_kit.usage_err("mono ${d.parent}: unknown subcommand '$sub' (run `mono ${d.parent} --help` for usage)"),
+    }
+}
+
+pub fn cmd_settings(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { mono_kit.CmdError } {
+    let d = SubDispatcher.new("settings", args)
+    d.cmd("role", "Resolve model route for a role", cmd_settings_role)?
+    d.finish()?
+}

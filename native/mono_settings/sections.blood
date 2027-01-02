@@ -1,0 +1,501 @@
+namespace mono_settings
+
+pub const ESTIMATE_SCALES: [str; 4] = ["tshirt", "fibonacci", "exponential", "linear"]
+pub const GREPTILE_MODES: [str; 3] = ["none", "own", "on-demand"]
+pub const DESIGN_TOOLS: [str; 3] = ["paper", "wonder", "figma"]
+pub const QA_SWITCHES: [str; 4] = ["enabled", "beforeMerge", "earlyStart", "screenCheck"]
+pub const SCREEN_HOST_CONFLICT: str = "screenCheck and hostVerification cannot both be on: host verification runs worker code with host rights and could forge the screen check"
+
+pub struct ReadSettingsOptions {
+    pub file: Option<str> = .None,
+    pub worktree: Option<str> = .None,
+    pub config: Option<std.json.Value> = .None,
+    pub choices: Option<std.json.Value> = .None,
+    pub has_explicit_choices: bool = false,
+    pub overlay: bool = true,
+    pub pack_root: str,
+}
+
+pub struct SettingsReport {
+    pub raw: std.json.Value,
+    pub choices: Option<std.json.Value>,
+    pub merged: std.json.Value,
+    pub effective: std.json.Value,
+    pub sources: std.json.Value,
+    pub aliases: Vec<ResolvedAlias>,
+    pub deprecated: Vec<DeprecatedField>,
+    pub unknown: Vec<UnknownSection>,
+    pub shape: str,
+    pub errors: Vec<str>,
+}
+
+pub fn SettingsReport.to_json(r: SettingsReport) -> std.json.Value {
+    let b = std.json.object()
+    b.push("raw", r.raw)
+    b.push("choices", r.choices ?? std.json.Value.Null)
+    b.push("merged", r.merged)
+    b.push("effective", r.effective)
+    b.push("sources", r.sources)
+    let al: Vec<std.json.Value> = []
+    for a in r.aliases {
+        let o = std.json.object(); o.push("role", jstr(a.role)); o.push("alias", jstr(a.alias)); o.push("family", jstr(a.family)); o.push("model", jstr(a.model)); al.push(o.finish())
+    }
+    b.push("aliases", json_list(move al))
+    let dep: Vec<std.json.Value> = []
+    for d in r.deprecated { let o = std.json.object(); o.push("field", jstr(d.field)); o.push("kind", jstr(d.kind)); dep.push(o.finish()) }
+    b.push("deprecated", json_list(move dep))
+    let unk: Vec<std.json.Value> = []
+    for u in r.unknown { let o = std.json.object(); o.push("field", jstr(u.field)); o.push("file", jstr(u.file)); o.push("suggestion", jopt_str(u.suggestion)); unk.push(o.finish()) }
+    b.push("unknown", json_list(move unk))
+    b.push("shape", jstr(r.shape))
+    let errs: Vec<std.json.Value> = []
+    for e in r.errors { errs.push(jstr(e)) }
+    b.push("errors", json_list(move errs))
+    b.finish()
+}
+
+priv fn need(ok: bool, prefix: str, msg: str) fails { mono_kit.CmdError } { if !ok { fail mono_kit.err("$prefix: $msg") } }
+priv fn is_nonempty_str(v: Option<std.json.Value>) -> bool { match v { .Some(x) => match x.as_str() { .Some(s) => !s.trim().is_empty(), .None => false }, .None => false } }
+priv fn is_clean_line(v: Option<std.json.Value>) -> bool {
+    let .Some(x) = v else { return false }
+    let .Some(s) = x.as_str() else { return false }
+    !s.trim().is_empty() && !s.contains("\r") && !s.contains("\n") && !s.contains("\u{0}")
+}
+priv fn all_nonempty(list: Vec<str>) -> bool { for s in list { if s.trim().is_empty() { return false } }; true }
+
+priv fn validate_deploy_config(deploy: std.json.Value) fails { mono_kit.CmdError } {
+    need(only_keys(deploy, ["targets"]), "deploy", "expected {targets}, unknown field")?
+    let targets = obj_get(deploy, "targets") ?? std.json.Value.Null
+    need(targets.is_array() && targets.len() > 0u64, "deploy", "targets must be nonempty")?
+    let domain_re = mono_kit.compile_re("(?i)^[a-z0-9.-]+(?::[0-9]+)?$")?
+    let team_re = mono_kit.compile_re("(?i)^team_[a-z0-9_-]+$")?
+    for i in 0u64..targets.len() {
+        let target = list_at(targets, i) ?? std.json.Value.Null
+        let kind = mono_kit.json_str(target, "kind") ?? ""
+        let (allowed, required): (Vec<str>, Vec<str>) = match (if kind == "command" { "local" } else { kind.clone() }) {
+            "vercel" => (["kind", "paths", "domain", "team", "check"], ["domain", "team", "check"]),
+            "local" => (["kind", "paths", "command", "check"], ["command", "check"]),
+            "pack" => (["kind"], []),
+            "none" => (["kind", "paths", "reason"], ["reason"]),
+            _ => { fail mono_kit.err("deploy: unknown target kind") },
+        }
+        need(target.is_object(), "deploy", "unknown target kind")?
+        need(only_keys(target, allowed.view_of()), "deploy", "unknown target field (at most five)")?
+        if obj_get(target, "paths") is .Some(pv) {
+            let ok = match arr_strs(pv) {
+                .Some(ps) => !ps.is_empty() && (for pat in ps {
+                    if !is_clean_line(.Some(jstr(pat))) || pat.starts_with("/") { break false }
+                    for part in pat.split("/") { if part == "." || part == ".." { break false } } else { true }
+                    let bad = for c in pat.chars() { if c == '\\' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' { break true } } else { false }
+                    if bad || pat.contains("/../") || pat.contains("/./") || pat == "." || pat == ".." || pat.starts_with("./") || pat.starts_with("../") || pat.ends_with("/.") || pat.ends_with("/..") { break false }
+                } else { true }),
+                .None => false,
+            }
+            need(ok, "deploy", "paths require root-relative patterns with * or **")?
+        }
+        for req in required { need(is_clean_line(obj_get(target, req)), "deploy", "$kind.$req required")? }
+        if kind == "vercel" {
+            need(regex.is_match(domain_re, mono_kit.json_str(target, "domain") ?? ""), "deploy", "domain must be bare name")?
+            need(regex.is_match(team_re, mono_kit.json_str(target, "team") ?? ""), "deploy", "team must be a Vercel team ID")?
+        }
+    }
+}
+
+priv fn ci_verification_refusal(deploy: Option<std.json.Value>) -> Option<str> fails { mono_kit.CmdError } {
+    let .Some(dep) = deploy else { return .Some("orchestration.delivery.ciVerification требует deploy.targets с хотя бы одной выпускающей целью через шаг Mono (pack, local или command)") }
+    if dep.is_null() { return .Some("orchestration.delivery.ciVerification требует deploy.targets с хотя бы одной выпускающей целью через шаг Mono (pack, local или command)") }
+    validate_deploy_config(dep)?
+    let targets = obj_get(dep, "targets") ?? std.json.Value.Null
+    let disallowed: Vec<str> = []
+    let seen = Set.new<str>()
+    let has_release = false
+    for i in 0u64..targets.len() {
+        let kind = mono_kit.json_str(list_at(targets, i) ?? empty_obj(), "kind") ?? ""
+        if str_in(kind, ["pack", "local", "command"]) { has_release = true }
+        else if kind != "none" && seen.insert(kind.clone()) { disallowed.push(kind) }
+    }
+    if !disallowed.is_empty() { return .Some("orchestration.delivery.ciVerification недоступна при цели, выходящей при вливании (${std.text.join(disallowed, ", ")}): все выпускающие цели должны выходить через шаг Mono (pack, local или command)") }
+    if !has_release { return .Some("orchestration.delivery.ciVerification требует хотя бы одну выпускающую цель через шаг Mono (pack, local или command); одних целей none недостаточно") }
+    .None
+}
+
+priv fn pick_bool(cfg: std.json.Value, pack: std.json.Value, key: str, fb: Option<bool>) -> Option<bool> {
+    let v: Option<std.json.Value> = match obj_get(cfg, key) { .Some(x) => if x.is_null() { obj_get(pack, key) } else { .Some(x) }, .None => obj_get(pack, key) }
+    match v { .Some(x) => if x.is_null() { fb } else { x.as_bool() }, .None => fb }
+}
+
+pub fn delivery_config(root: std.json.Value, defaults: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
+    let configured = get_path(root, "orchestration.delivery")
+    if configured is .Some(c) { if !c.is_object() { fail mono_kit.err("orchestration.delivery must be an object") } }
+    let cfg = configured ?? empty_obj()
+    let pack = obj_get(defaults, "delivery") ?? empty_obj()
+    let ci_raw = if obj_has(cfg, "ciVerification") { obj_get(cfg, "ciVerification") } else { obj_get(pack, "ciVerification") }
+    let ci = match ci_raw {
+        .None => std.json.Value.Null,
+        .Some(v) => if v.is_null() { std.json.Value.Null } else {
+            let f = "orchestration.delivery.ciVerification"
+            if !v.is_object() { fail mono_kit.err("$f must be an object {check, waitSec} or null") }
+            let unk: Vec<str> = []
+            for k in obj_keys(v) { if k != "check" && k != "waitSec" { unk.push(k.clone()) } }
+            if !unk.is_empty() { fail mono_kit.err("$f may only contain check and waitSec (unknown: ${std.text.join(unk, ", ")})") }
+            let chk = mono_kit.json_str(v, "check") ?? ""
+            if !is_trimmed_nonempty(chk) || has_control_char(chk) { fail mono_kit.err("$f.check must be a trimmed nonempty string without control characters") }
+            let wv = obj_get(v, "waitSec") ?? std.json.Value.Null
+            if !(match wv.as_f64() { .Some(n) => n > 0.0, .None => false }) { fail mono_kit.err("$f.waitSec must be a positive number") }
+            let b = std.json.object(); b.push("check", jstr(chk)); b.push("waitSec", wv); b.finish()
+        },
+    }
+    let .Some(hv) = pick_bool(cfg, pack, "hostVerification", .None) else { fail mono_kit.err("orchestration.delivery.hostVerification must be true or false") }
+    let .Some(rv) = pick_bool(cfg, pack, "releaseVerification", .Some(false)) else { fail mono_kit.err("orchestration.delivery.releaseVerification must be true or false") }
+    let has_dv = match get_path(root, "orchestration.dispatch.verification") {
+        .Some(v) => v.is_object() && is_nonempty_str(obj_get(v, "command")) && (match obj_get(v, "args") { .Some(a) => arr_strs(a).is_some(), .None => false }),
+        .None => false,
+    }
+    if rv && !has_dv { fail mono_kit.err("orchestration.delivery.releaseVerification requires orchestration.dispatch.verification ({command, args})") }
+    if !ci.is_null() {
+        if !rv { fail mono_kit.err("orchestration.delivery.ciVerification requires orchestration.delivery.releaseVerification: true") }
+        if ci_verification_refusal(obj_get(root, "deploy"))? is .Some(msg) { fail mono_kit.err(msg) }
+    }
+    let b = std.json.object(); b.push("hostVerification", jbool(hv)); b.push("releaseVerification", jbool(rv)); b.push("ciVerification", ci); b.finish()
+}
+
+pub fn ship_bot_mode(config: std.json.Value) -> Option<str> fails { mono_kit.CmdError } {
+    let .Some(g) = get_path(config, "orchestration.ship.greptile") else { return .None }
+    let f = "orchestration.ship.greptile"
+    if !g.is_object() { fail mono_kit.err("$f must be an object") }
+    let mode = mono_kit.json_str(g, "mode") ?? ""
+    if !str_in(mode, GREPTILE_MODES) { fail mono_kit.err("$f.mode must be none, own or on-demand") }
+    let allowed: Vec<str> = if mode == "none" { ["mode"] } else { ["mode", "audience", "securityReview"] }
+    if !only_keys(g, allowed.view_of()) { fail mono_kit.err("$f in mode $mode may only contain ${std.text.join(allowed, ", ")}") }
+    if mode != "none" {
+        if !str_in(mono_kit.json_str(g, "audience") ?? "", ["external", "internal"]) { fail mono_kit.err("$f.audience must be external or internal") }
+        if !str_in(mono_kit.json_str(g, "securityReview") ?? "", ["on", "declined"]) { fail mono_kit.err("$f.securityReview must be on or declined") }
+    }
+    .Some(mode)
+}
+
+pub fn ship_bot_checks(config: std.json.Value, defaults: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
+    let list_opt: Option<Vec<str>> = match get_path(config, "orchestration.ship.botChecks") {
+        .Some(v) => arr_strs(v),
+        .None => {
+            let mode = ship_bot_mode(config)?
+            let base = arr_strs(get_path(defaults, "reviewBots.ship") ?? empty_list()) ?? []
+            if (mode == .Some("own") || mode == .Some("on-demand")) && !str_in("Greptile Review", base.view_of()) { base.push("Greptile Review") }
+            .Some(move base)
+        },
+    }
+    let .Some(names) = list_opt else { fail mono_kit.err("orchestration.ship.botChecks must be a list of unique bot names") }
+    let seen = Set.new<str>()
+    let out: Vec<std.json.Value> = []
+    for name in names {
+        if !is_trimmed_nonempty(name) || !seen.insert(name.clone()) { fail mono_kit.err("orchestration.ship.botChecks must be a list of unique bot names") }
+        out.push(jstr(name))
+    }
+    json_list(move out)
+}
+
+priv fn check_rel_path(val: Option<std.json.Value>, label: str, dir: bool) fails { mono_kit.CmdError } {
+    let s = match val { .Some(v) => v.as_str() ?? "", .None => "" }
+    let drive = s.len() >= 2u64 && ((s.byte(0u64) >= 65u8 && s.byte(0u64) <= 90u8) || (s.byte(0u64) >= 97u8 && s.byte(0u64) <= 122u8)) && s.byte(1u64) == 58u8
+    need(!s.trim().is_empty() && !s.contains("\\") && !s.contains("\u{0}") && !s.starts_with("/") && !drive, "landing", "$label must be a repository-relative path")?
+    let t = if dir && s.ends_with("/") { s[0u64..(s.len() - 1u64)].clone() } else { s.clone() }
+    for part in t.split("/") { need(!part.is_empty() && part != "." && part != "..", "landing", "$label has invalid path segments")? }
+}
+
+pub fn validate_landing(config: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
+    let .Some(l) = obj_get(config, "landing") else { return std.json.Value.Null }
+    need(l.is_object(), "landing", "landing must be an object")?
+    need(only_keys(l, ["serialPaths", "changelog", "validation", "install"]), "landing", "landing contains unknown keys")?
+    if obj_get(l, "serialPaths") is .Some(sp) {
+        need(sp.is_array(), "landing", "serialPaths must be an array")?
+        let seen = Set.new<str>()
+        for i in 0u64..sp.len() {
+            let it = list_at(sp, i)
+            check_rel_path(it, "serialPaths entry", true)?
+            need(seen.insert(match it { .Some(x) => x.as_str() ?? "", .None => "" }), "landing", "serialPaths contains duplicates")?
+        }
+    }
+    if obj_get(l, "changelog") is .Some(cl) {
+        need(cl.is_object(), "landing", "changelog must be an object")?
+        need(only_keys(cl, ["fragmentDir", "target", "heading"]), "landing", "changelog contains unknown keys")?
+        check_rel_path(obj_get(cl, "fragmentDir"), "changelog.fragmentDir", true)?
+        check_rel_path(obj_get(cl, "target"), "changelog.target", false)?
+        let h = mono_kit.json_str(cl, "heading") ?? ""
+        need(!h.trim().is_empty() && !h.contains("\n") && !h.contains("\r"), "landing", "changelog.heading must be a non-empty line")?
+    }
+    if obj_get(l, "validation") is .Some(vl) {
+        need(vl.is_object(), "landing", "validation must be an object")?
+        need(only_keys(vl, ["check", "timeoutSec"]), "landing", "validation contains unknown keys")?
+        need(is_nonempty_str(obj_get(vl, "check")), "landing", "validation.check must be non-empty")?
+        need(match obj_get(vl, "timeoutSec") { .Some(v) => match v.as_i64() { .Some(n) => n > 0i64, .None => false }, .None => false }, "landing", "validation.timeoutSec must be a positive integer")?
+    }
+    if obj_get(l, "install") is .Some(ins) { need(str_in(ins.as_str() ?? "", ["per-merge", "wave-drain"]), "landing", "install must be per-merge or wave-drain")? }
+    l
+}
+
+priv fn uses_qa_port(start: str) -> bool {
+    if start.contains("$${QA_PORT}") { return true }
+    let at: u64 = 0u64
+    while at < start.len() {
+        let idx = start.find_from("$$QA_PORT", at) catch { NotFound {} => return false }
+        let after = idx + 8u64
+        if after >= start.len() { return true }
+        let c = start.byte(after)
+        if !((c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8) { return true }
+        at = after
+    }
+    false
+}
+
+priv fn has_qa_recipe(qa: std.json.Value) -> bool {
+    if !qa.is_object() { return false }
+    for k in obj_keys(qa) { if !str_in(k, QA_SWITCHES) { return true } }
+    false
+}
+
+priv fn validate_qa_config(qa: std.json.Value, config: std.json.Value) fails { mono_kit.CmdError } {
+    need(qa.is_object(), "qa", "must be an object")?
+    need(only_keys(qa, ["mode", "install", "start", "ready", "data", "forbiddenActions", "skills", "enabled", "beforeMerge", "earlyStart", "screenCheck", "seats"]), "qa", "unknown field")?
+    for sw in QA_SWITCHES { if obj_get(qa, sw) is .Some(v) { need(v.is_bool(), "qa", "$sw must be boolean")? } }
+    if mono_kit.json_bool(qa, "screenCheck") == .Some(true) && path_bool(config, "orchestration.delivery.hostVerification") == .Some(true) { fail mono_kit.err(SCREEN_HOST_CONFLICT) }
+    if !has_qa_recipe(qa) { return }
+    let mode = mono_kit.json_str(qa, "mode") ?? ""
+    need(str_in(mode, ["web", "terminal", "mobile", "macos"]), "qa", "mode must be web, terminal, mobile or macos")?
+    if obj_get(qa, "seats") is .Some(sv) {
+        need(mode == "mobile", "qa", "seats applies only to mode mobile (web, terminal and macos checks take no simulator seat); remove it for mode $mode")?
+        need(match sv.as_i64() { .Some(n) => n >= 1i64 && n <= 9_007_199_254_740_991i64, .None => false }, "qa", "seats must be a whole number of simulator seats, 1 or more")?
+    }
+    need(match obj_get(qa, "install") { .Some(v) => match arr_strs(v) { .Some(l) => all_nonempty(l), .None => false }, .None => false }, "qa", "install must be an array of commands (empty when no installation is needed)")?
+    need(is_nonempty_str(obj_get(qa, "start")), "qa", "start is required")?
+    if mode == "web" || mode == "mobile" { need(uses_qa_port(mono_kit.json_str(qa, "start") ?? ""), "qa", "start must use the assigned $$QA_PORT")? }
+    let ready = obj_get(qa, "ready") ?? std.json.Value.Null
+    need(only_keys(ready, ["command", "identity"]) && is_nonempty_str(obj_get(ready, "command")) && is_nonempty_str(obj_get(ready, "identity")), "qa", "ready requires command and copy identity proof")?
+    let data = obj_get(qa, "data") ?? std.json.Value.Null
+    let d_src = mono_kit.json_str(data, "source") ?? ""
+    need(only_keys(data, ["source", "description"]) && str_in(d_src, ["read-only", "synthetic", "qaAuth", "local-fixtures"]) && is_nonempty_str(obj_get(data, "description")), "qa", "data requires source and description")?
+    if d_src == "qaAuth" { need(str_in(mono_kit.json_str(config, "qaAuth") ?? "", ["cookie-import", "test-account", "owner-session"]), "qa", "data source qaAuth requires qaAuth policy")? }
+    need(match obj_get(qa, "forbiddenActions") { .Some(v) => match arr_strs(v) { .Some(l) => !l.is_empty() && all_nonempty(l), .None => false }, .None => false }, "qa", "forbiddenActions must list external action restrictions")?
+    if obj_get(qa, "skills") is .Some(sk) {
+        need(only_keys(sk, ["indexFile", "hosts", "perChange"]), "qa", "skills has unknown fields or is not an object")?
+        let idx = mono_kit.json_str(sk, "indexFile") ?? ""
+        need(!idx.trim().is_empty() && idx.ends_with(".json") && !idx.contains("\n") && !idx.contains("\r"), "qa", "skills.indexFile must name a JSON index")?
+        let h_ok = match obj_get(sk, "hosts") {
+            .Some(hv) => match arr_strs(hv) {
+                .Some(hs) => !hs.is_empty() && { let s = Set.new<str>(); for h in hs { if (h != "claude" && h != "codex") || !s.insert(h.clone()) { break false } } else { true } },
+                .None => false,
+            },
+            .None => false,
+        }
+        need(h_ok, "qa", "skills.hosts must be unique supported hosts")?
+        need(match obj_get(sk, "perChange") { .Some(v) => v.is_bool(), .None => false }, "qa", "skills.perChange must be boolean")?
+    }
+}
+
+priv fn qa_recipe_source(config: std.json.Value, pack_root: str) -> Option<str> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    if obj_get(config, "qa") is .Some(qa) { validate_qa_config(qa, config)?; if has_qa_recipe(qa) { return .Some("config") } }
+    let .Some(name) = mono_kit.json_str(config, "projectName") else { return .None }
+    if name.trim().is_empty() || name.contains("\n") || name.contains("\r") || name.contains("<") || name.contains(">") { return .None }
+    let .Some(text) = mono_kit.read_text_opt(std.path.join_in(.Posix, pack_root, "references/qa-recipes.md"))? else { return .None }
+    let marker = "<!-- mono-qa product: $name -->"
+    for line in text.lines() { if line == marker { return .Some("registry") } }
+    .None
+}
+
+pub fn validate_design_config(design: Option<std.json.Value>) fails { mono_kit.CmdError } {
+    let .Some(d) = design else { return }
+    need(d.is_object(), "design", "design must be an object")?
+    if obj_has(d, "tool") { need(str_in(mono_kit.json_str(d, "tool") ?? "", DESIGN_TOOLS), "design", "design.tool must be one of: paper, wonder, figma (omitted: the Design stage asks once)")? }
+    let .Some(parts) = obj_get(d, "parts") else { return }
+    need(parts.is_object(), "design", "design.parts must be an object")?
+    let key_re = mono_kit.compile_re("^[A-Za-z0-9_-]+$")?
+    let url_re = mono_kit.compile_re("(?i)^https://[^/\\\\\\s][^\\\\\\s]*$")?
+    for (key, part) in obj_entries(parts) {
+        let f = "design.parts.$key"
+        need(regex.is_match(key_re, key) && !is_unsafe_key(key), "design", "invalid design.parts key ${std.json.encode(key)}")?
+        need(part.is_object(), "design", "$f must be an object")?
+        for name in obj_keys(part) { need(str_in(name, ["path", "tool", "main", "sandbox"]), "design", "unknown field $f.$name")? }
+        if obj_has(part, "path") { need(is_nonempty_str(obj_get(part, "path")), "design", "$f.path must be a nonempty string")? }
+        if obj_has(part, "tool") { need(str_in(mono_kit.json_str(part, "tool") ?? "", DESIGN_TOOLS), "design", "$f.tool must be one of: paper, wonder, figma")? }
+        for ln in ["main", "sandbox"] {
+            if obj_has(part, ln) {
+                let ok = match mono_kit.json_str(part, ln) { .Some(s) => regex.is_match(url_re, s) && (try std.url.parse(s)).is_ok(), .None => false }
+                need(ok, "design", "$f.$ln must be an HTTPS URL")?
+            }
+        }
+    }
+}
+
+pub fn resolve_estimate_scale(config: std.json.Value, defaults: std.json.Value) -> str fails { mono_kit.CmdError } {
+    if obj_get(config, "linearEstimates") is .Some(le) {
+        need(le.is_object(), "linearEstimates", "linearEstimates must be an object")?
+        for k in obj_keys(le) { need(k == "scale", "linearEstimates", "unknown field linearEstimates.$k")? }
+        if obj_has(le, "scale") {
+            let s = mono_kit.json_str(le, "scale") ?? ""
+            need(str_in(s, ESTIMATE_SCALES), "linearEstimates", "linearEstimates.scale must be one of: tshirt, fibonacci, exponential, linear")?
+            return s
+        }
+    }
+    let fb = path_str(defaults, "linearEstimates.scale") ?? "tshirt"
+    need(str_in(fb, ESTIMATE_SCALES), "linearEstimates", "default scale must be one of: tshirt, fibonacci, exponential, linear")?
+    fb
+}
+
+priv fn check_label_text(v: Option<std.json.Value>, field: str, max_len: u64) fails { mono_kit.CmdError } {
+    let ok = match v {
+        .Some(x) => match x.as_str() { .Some(s) => { let n = 0u64; for _ in s.chars() { n = n + 1u64 }; !s.trim().is_empty() && n <= max_len }, .None => false },
+        .None => false,
+    }
+    need(ok, "projectLabels", "$field must be a nonempty string up to $max_len characters")?
+}
+
+pub fn validate_project_labels_config(pl: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
+    if pl.as_bool() == .Some(false) { return pl.clone() }
+    need(pl.is_object(), "projectLabels", "projectLabels must be an object or false")?
+    let group = obj_get(pl, "group") ?? std.json.Value.Null
+    need(group.is_object(), "projectLabels", "projectLabels.group must be an object")?
+    check_label_text(obj_get(group, "name"), "projectLabels.group.name", 80u64)?
+    if obj_has(group, "description") { check_label_text(obj_get(group, "description"), "projectLabels.group.description", 255u64)? }
+    let labels = obj_get(pl, "labels") ?? std.json.Value.Null
+    need(labels.is_array() && labels.len() > 0u64, "projectLabels", "projectLabels.labels must be a nonempty list")?
+    let seen = Set.new<str>()
+    for i in 0u64..labels.len() {
+        let f = "projectLabels.labels[$i]"
+        let item = list_at(labels, i) ?? std.json.Value.Null
+        check_label_text(obj_get(item, "name"), "$f.name", 80u64)?
+        check_label_text(obj_get(item, "description"), "$f.description", 255u64)?
+        let name = mono_kit.json_str(item, "name") ?? ""
+        need(seen.insert(std.text.ascii_lower_str(name.trim())), "projectLabels", "$f.name repeats ${std.json.encode(name)}")?
+    }
+    pl.clone()
+}
+
+priv fn push_err(mut errors: Vec<str>, name: str, msg: str) { errors.push(if msg.starts_with("$name:") { msg.clone() } else { "$name: $msg" }) }
+priv fn src_str(val: std.json.Value, dotted: str) -> std.json.Value { jstr(if has_non_null_path(val, dotted) { "product" } else { "pack" }) }
+
+priv fn model_field_source(merged: std.json.Value, alias_by_role: Map<str, ResolvedAlias>, role: str, choice_role: str, field: str) -> std.json.Value {
+    if alias_by_role.lookup(choice_role).is_some() && field != "effort" { return jstr(if field == "engine" { "product" } else { "pack" }) }
+    if field == "engine" && has_path(merged, "models.roles.$role.transport") { return jstr("product") }
+    src_str(merged, "models.roles.$choice_role.${if field == "effort" && role == "autoreview" { "effortByRisk" } else { field.clone() }}")
+}
+
+priv fn read_models_section(merged: std.json.Value, defaults: std.json.Value, pack_root: str, mut srcs: std.json.ObjectBuilder, mut errors: Vec<str>, mut aliases: Vec<ResolvedAlias>) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let hosts = settings_hosts(defaults)
+    let def_models = obj_get(defaults, "models") ?? empty_obj()
+    let def_roles = obj_get(def_models, "roles") ?? empty_obj()
+    if obj_get(merged, "models") is .Some(m) {
+        let shape_m = if match obj_get(m, "roles") { .Some(r) => r.is_object(), .None => false } { mono_kit.json_set_field(m.clone(), "roles", empty_obj())? } else { m.clone() }
+        let sc = std.json.object(); sc.push("models", shape_m)
+        let _ = validate_models(sc.finish(), pack_root, if !hosts.is_empty() { hosts[0u64].clone() } else { "codex" }, "autoreview", false)?
+        if obj_get(m, "roles") is .Some(mr) {
+            if mr.is_object() { for name in obj_keys(mr) { if !obj_has(def_roles, name) { errors.push("models: unknown role $name") } } }
+        }
+    }
+    let alias_by_role = Map.new<str, ResolvedAlias>()
+    let out_b = std.json.object()
+    let role_names = obj_keys(def_roles)
+    let merged_roles = get_path(merged, "models.roles")
+    for host in hosts {
+        let routes_b = std.json.object()
+        for role in role_names {
+            let whole = whole_config_role(role)
+            let rr = try {
+                let (res_cfg, res_al) = if whole { resolve_aliases(merged, pack_root)? } else { resolve_aliases(role_scope(merged, role, def_models)?, pack_root)? }
+                for a in res_al { alias_by_role.insert(a.role.clone(), a.clone()) }
+                role_route(role, res_cfg, pack_root, host, if whole { .Some("code-review") } else { .None })?
+            }
+            match move rr {
+                .Ok(route) => {
+                    routes_b.push(role, route.to_json())
+                    let mc = model_choice_role(def_models, merged_roles, role, route.engine)
+                    srcs.push("models.$host.$role.engine", model_field_source(merged, alias_by_role, role, role, "engine"))
+                    srcs.push("models.$host.$role.model", model_field_source(merged, alias_by_role, role, mc, "model"))
+                    srcs.push("models.$host.$role.effort", model_field_source(merged, alias_by_role, role, role, "effort"))
+                },
+                .Err(e) => {
+                    let eb = std.json.object(); eb.push("error", jstr(e.message)); routes_b.push(role, eb.finish())
+                    let stripped = if e.message.starts_with("models: ") { e.message[8u64..e.message.len()].clone() } else { e.message.clone() }
+                    errors.push("models: $host $role: $stripped")
+                },
+            }
+        }
+        out_b.push(host, routes_b.finish())
+    }
+    for k in alias_by_role.keys_view() { if alias_by_role.lookup(k) is .Some(a) { aliases.push(a) } }
+    out_b.finish()
+}
+
+pub fn read_settings(opts: ReadSettingsOptions) -> SettingsReport needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let defaults = pack_defaults(opts.pack_root)?
+    let raw = match opts.config {
+        .Some(c) => c,
+        .None => match opts.file {
+            .Some(f) => read_config_file(f)?,
+            .None => match opts.worktree {
+                .Some(wt) => { let m = config_file(wt); if mono_kit.exists_follow(m) { read_json_file(m)? } else { empty_obj() } },
+                .None => empty_obj(),
+            },
+        },
+    }
+    let chosen: Option<std.json.Value> = if !opts.overlay { .None }
+        else if opts.has_explicit_choices { opts.choices }
+        else if opts.file is .Some(f) { choices_beside(f)? }
+        else if opts.worktree is .Some(wt) { choices_beside(config_file(wt))? }
+        else { .None }
+    let merged = match chosen { .Some(ch) => overlay_choices(raw, ch)?, .None => raw.clone() }
+    let errors: Vec<str> = []
+    let eff = std.json.object()
+    let srcs = std.json.object()
+    let aliases: Vec<ResolvedAlias> = []
+
+    match (try read_models_section(merged, defaults, opts.pack_root, mut srcs, mut errors, mut aliases)) {
+        .Ok(v) => eff.push("models", v),
+        .Err(e) => push_err(mut errors, "models", e.message),
+    }
+    match (try delivery_config(merged, defaults)) {
+        .Ok(v) => { for k in obj_keys(v) { srcs.push("delivery.$k", src_str(merged, "orchestration.delivery.$k")) }; eff.push("delivery", v) },
+        .Err(e) => push_err(mut errors, "delivery", e.message),
+    }
+    match (try ship_bot_checks(merged, defaults)) {
+        .Ok(v) => { srcs.push("reviewBots", src_str(merged, "orchestration.ship.botChecks")); eff.push("reviewBots", v) },
+        .Err(e) => push_err(mut errors, "reviewBots", e.message),
+    }
+    match (try validate_landing(merged)) {
+        .Ok(v) => { srcs.push("landing", src_str(merged, "landing")); eff.push("landing", v) },
+        .Err(e) => push_err(mut errors, "landing", e.message),
+    }
+
+    srcs.push("qa.beforeMerge", src_str(merged, "qa.beforeMerge"))
+    srcs.push("qa.seats", src_str(raw, "qa.seats"))
+    let bm = path_bool(merged, "qa.beforeMerge") ?? (path_bool(defaults, "qa.beforeMerge") != .Some(false))
+    let seats = match get_path(raw, "qa.seats") { .Some(v) => if v.is_null() { get_path(defaults, "qa.seats") ?? std.json.Value.from_i64(1i64) } else { v }, .None => get_path(defaults, "qa.seats") ?? std.json.Value.from_i64(1i64) }
+    let recipe = match (try qa_recipe_source(merged, opts.pack_root)) {
+        .Ok(o) => jopt_str(o),
+        .Err(e) => { errors.push("qa: ${e.message}"); std.json.Value.Null },
+    }
+    let qa_b = std.json.object(); qa_b.push("beforeMerge", jbool(bm)); qa_b.push("seats", seats); qa_b.push("recipe", recipe); eff.push("qa", qa_b.finish())
+
+    let design_res = try {
+        validate_design_config(obj_get(merged, "design"))?
+        srcs.push("design.tool", src_str(merged, "design.tool"))
+        let fallback = if path_bool(defaults, "design.askOnce") == .Some(true) { std.json.Value.Null } else { jstr("paper") }
+        let tool = match get_path(merged, "design.tool") { .Some(v) => if v.is_null() { fallback } else { v }, .None => fallback }
+        let db = std.json.object(); db.push("tool", tool)
+        if get_path(merged, "design.parts") is .Some(parts) { db.push("parts", parts) }
+        db.finish()
+    }
+    match move design_res { .Ok(v) => eff.push("design", v), .Err(e) => push_err(mut errors, "design", e.message) }
+
+    match (try resolve_estimate_scale(merged, defaults)) {
+        .Ok(sc) => { srcs.push("linearEstimates.scale", src_str(merged, "linearEstimates.scale")); let lb = std.json.object(); lb.push("scale", jstr(sc)); eff.push("linearEstimates", lb.finish()) },
+        .Err(e) => push_err(mut errors, "linearEstimates", e.message),
+    }
+    if obj_get(merged, "projectLabels") is .Some(pl) {
+        match (try validate_project_labels_config(pl)) { .Ok(v) => eff.push("projectLabels", v), .Err(e) => push_err(mut errors, "projectLabels", e.message) }
+    }
+
+    SettingsReport {
+        raw: raw.clone(), choices: chosen.clone(), merged, effective: eff.finish(), sources: srcs.finish(), aliases,
+        deprecated: deprecated_fields(raw, defaults), unknown: unknown_sections(raw, chosen, defaults),
+        shape: if is_old_shape(raw, defaults) { "old" } else { "new" }, errors,
+    }
+}

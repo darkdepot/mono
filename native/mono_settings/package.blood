@@ -1,0 +1,8 @@
+Package {
+    name: "mono_settings"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "mono_kit" }
+    ]
+}

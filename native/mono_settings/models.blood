@@ -1,0 +1,523 @@
+namespace mono_settings
+
+pub const RISK_KEYS: [str; 5] = ["tiny", "standard", "deep", "risky", "riskyCritical"]
+pub const WORKER_ROLES: [str; 3] = ["worker-default", "worker-complex", "worker-claude"]
+pub const REVIEW_ROUND_ROLES: [str; 2] = ["code-review", "code-review-checker"]
+pub const MODEL_ALIASES: [str; 3] = ["gpt-latest", "claude-latest", "gemini-latest"]
+
+@derive(std.Eq, std.Show)
+pub struct Provider { pub id: str, pub endpoint: Option<str> }
+
+@derive(std.Eq, std.Show)
+pub struct ModelRoute {
+    pub engine: str,
+    pub model: str,
+    pub effort: Option<str>,
+    pub effort_by_risk: Option<Vec<(str, str)>>,
+    pub provider: Provider,
+    pub credential_env: Option<str>,
+    pub overridden: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ResolvedRole { pub route: ModelRoute, pub fingerprint: str }
+
+@derive(std.Eq, std.Show)
+pub struct ResolvedAlias { pub role: str, pub alias: str, pub family: str, pub model: str }
+
+pub struct ResolveRoleOptions {
+    pub host: Option<str> = .None,
+    pub pack_root: str,
+    pub config_digest: Option<str> = .None,
+    pub pinned_fingerprint: Option<str> = .None,
+    pub legacy_pins: Option<bool> = .None,
+}
+
+pub fn transport_engine(name: str) -> Option<str> {
+    match name {
+        "codex-cli" | "codex" => .Some("codex"),
+        "claude-cli" | "claude-code-desktop" | "fallback" | "claude" => .Some("claude"),
+        "agy-cli" | "antigravity" => .Some("antigravity"),
+        _ => .None,
+    }
+}
+
+pub fn native_provider(engine: str) -> Option<str> {
+    match engine { "claude" => .Some("anthropic"), "codex" => .Some("openai"), "antigravity" => .Some("google"), _ => .None }
+}
+
+pub fn engine_family(engine: str) -> Option<str> {
+    match engine { "codex" => .Some("gpt"), "claude" => .Some("claude"), "antigravity" => .Some("antigravity"), _ => .None }
+}
+
+pub fn valid_effort(engine: str, effort: str) -> bool {
+    match engine {
+        "claude" | "codex" => str_in(effort, ["low", "medium", "high", "xhigh", "max"]),
+        "antigravity" => str_in(effort, ["none", "low", "medium", "high", "xhigh", "max"]),
+        _ => false,
+    }
+}
+
+pub fn is_short_claude_model(model: str) -> bool { str_in(model, ["opus", "sonnet", "haiku", "fable"]) }
+pub fn whole_config_role(role: str) -> bool { str_in(role, WORKER_ROLES) || str_in(role, REVIEW_ROUND_ROLES) }
+
+pub fn review_engine(model: str) -> Option<str> {
+    if model.starts_with("gpt-") { return .Some("codex") }
+    if model.starts_with("gemini-") { return .Some("antigravity") }
+    if model.starts_with("claude-") || is_short_claude_model(model) { .Some("claude") } else { .None }
+}
+
+pub fn resolve_agy_effort(model: str, effort: Option<str> = .None) -> Option<str> fails { mono_kit.CmdError } {
+    if model.trim().is_empty() { fail mono_kit.err("agy-cli requires a model identifier") }
+    if model == "gemini-latest" { return effort.clone() }
+    for suffix in ["none", "low", "medium", "high", "xhigh", "max"] {
+        let tail = "-$suffix"
+        if model.ends_with(tail) && model.len() > tail.len() {
+            return match effort { .Some(e) => .Some(e.clone()), .None => .Some(suffix.clone()) }
+        }
+    }
+    effort.clone()
+}
+
+pub fn ModelRoute.to_json(r: ModelRoute) -> std.json.Value {
+    let pb = std.json.object()
+    pb.push("id", jstr(r.provider.id))
+    pb.push("endpoint", jopt_str(r.provider.endpoint))
+    let cred = jopt_str(r.credential_env)
+    let b = std.json.object()
+    b.push("engine", jstr(r.engine))
+    b.push("model", jstr(r.model))
+    if r.effort_by_risk is .Some(ebr) {
+        let eb = std.json.object()
+        for i in 0u64..ebr.len() { eb.push(ebr[i].0, jstr(ebr[i].1)) }
+        if r.overridden { b.push("effortByRisk", eb.finish()); b.push("provider", pb.finish()); b.push("credentialEnv", cred) }
+        else { b.push("provider", pb.finish()); b.push("credentialEnv", cred); b.push("effortByRisk", eb.finish()) }
+    } else {
+        b.push("effort", jopt_str(r.effort))
+        b.push("provider", pb.finish())
+        b.push("credentialEnv", cred)
+    }
+    b.finish()
+}
+
+priv fn mneed(ok: bool, msg: str) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    if !ok { fail mono_kit.err("models: ${mono_kit.redact_error(msg)}") }
+}
+
+priv fn check_fields(val: std.json.Value, allowed: [str], label: str) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    mneed(val.is_object(), "$label must be an object")?
+    let extra: Vec<str> = []
+    for k in obj_keys(val) { if !str_in(k, allowed) { extra.push(k.clone()) } }
+    if extra.is_empty() { return }
+    let names = std.text.join(extra, ", ")
+    if label == "roles" { mneed(false, if extra.len() == 1u64 { "unknown role $names" } else { "unknown roles: $names" })? }
+    mneed(false, "$label has unsupported fields: $names")?
+}
+
+priv fn is_env_var(s: str) -> bool fails { mono_kit.CmdError } {
+    regex.is_match(mono_kit.compile_re("^[A-Z][A-Z0-9_]*$")?, s)
+}
+
+priv fn check_token(val: Option<std.json.Value>, label: str) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let re = mono_kit.compile_re("^[A-Za-z0-9][A-Za-z0-9._/:\\[\\]-]{0,199}$")?
+    let ok = match val {
+        .Some(v) => match v.as_str() {
+            .Some(s) => regex.is_match(re, s) && !std.text.ascii_lower_str(s).starts_with("sk-") && !std.text.ascii_lower_str(s).starts_with("sk_"),
+            .None => false,
+        },
+        .None => false,
+    }
+    mneed(ok, "$label must be a non-secret identifier")?
+}
+
+pub fn provider_for(value: std.json.Value, engine: str, role: str) -> (Provider, Option<str>) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    check_fields(value, ["id", "endpoint", "credentialEnv"], "$role.provider")?
+    check_token(obj_get(value, "id"), "$role.provider.id")?
+    let id = mono_kit.json_str(value, "id") ?? ""
+    mneed(obj_has(value, "endpoint") && obj_has(value, "credentialEnv"), "$role.provider requires endpoint and credentialEnv (null for native auth)")?
+    let ep_val = obj_get(value, "endpoint") ?? std.json.Value.Null
+    let endpoint: Option<str> = if ep_val.is_null() { .None } else {
+        let ep_str = ep_val.as_str() ?? ""
+        let parsed = try std.url.parse(ep_str)
+        let ok_url = match parsed {
+            .Ok(u) => ep_val.is_str() && u.scheme == "https" && u.username().is_empty() && u.password().is_empty()
+                && (u.query ?? "").is_empty() && (u.fragment ?? "").is_empty(),
+            .Err(_) => false,
+        }
+        mneed(ok_url, "$role.provider.endpoint must be a credential-free HTTPS URL")?
+        let .Ok(u) = parsed else { fail mono_kit.err("models: $role.provider.endpoint must be a credential-free HTTPS URL") }
+        let decoded = ""
+        let seg_ok = if (try std.url.decode_component(u.path, mut decoded)).is_ok() {
+            for seg in decoded.split("/") {
+                let l = std.text.ascii_lower_str(seg)
+                if l.starts_with("sk-") || l.starts_with("sk_") { break false }
+            } else { true }
+        } else { false }
+        mneed(seg_ok, "$role.provider.endpoint must not contain credential-shaped path segments")?
+        .Some(ep_str)
+    }
+    let cred_val = obj_get(value, "credentialEnv") ?? std.json.Value.Null
+    let cred_env: Option<str> = if cred_val.is_null() { .None } else {
+        mneed(match cred_val.as_str() { .Some(s) => is_env_var(s)?, .None => false }, "$role.provider.credentialEnv must be a variable name")?
+        cred_val.as_str()
+    }
+    let native = native_provider(engine) ?? ""
+    if id != native || endpoint.is_some() { mneed(cred_env.is_some(), "$role: external provider requires credentialEnv")? }
+    if str_in(engine, ["claude", "codex", "antigravity"]) && id != native { mneed(endpoint.is_some(), "$role: external provider requires endpoint")? }
+    (Provider { id, endpoint }, cred_env)
+}
+
+priv fn check_cred_walk(value: std.json.Value, loc: str, sec_re: regex.Matcher, decl_re: regex.Matcher) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    match value {
+        std.json.Value.Object { .. } => for (k, entry) in obj_entries(value) {
+            let at = if loc.is_empty() { k.clone() } else { "$loc.$k" }
+            if regex.is_match(sec_re, k) {
+                let ok_val = entry.is_null() || match entry.as_str() { .Some(s) => is_env_var(s)?, .None => false }
+                mneed(k == "credentialEnv" && regex.is_match(decl_re, loc) && ok_val, "credential values/fields forbidden at $at")?
+            }
+            check_cred_walk(entry, at, sec_re, decl_re)?
+        },
+        std.json.Value.List { items } => for i in 0u64..items.len() {
+            check_cred_walk(items[i].clone(), if loc.is_empty() { "$i" } else { "$loc.$i" }, sec_re, decl_re)?
+        },
+        _ => (),
+    }
+}
+
+priv fn policy_table_models(pack_root: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let text = mono_kit.read_text(std.path.join_in(.Posix, pack_root, "references/model-policy.md"))?
+    let host_re = mono_kit.compile_re("^claude-code: ([^;\\s]+); codex: ([^;\\s]+)$")?
+    let in_roles = false
+    let roles_b = std.json.object()
+    for line in text.lines() {
+        if line.trim() == "## Roles" { in_roles = true; continue }
+        if in_roles && line.starts_with("## ") { break }
+        if !in_roles || !line.starts_with("| `") { continue }
+        let cells = line.split("|")
+        if cells.len() < 4u64 { continue }
+        let role = cells[1u64].trim().replace("`", "")
+        let model = cells[2u64].trim().replace("`", "")
+        let effort = cells[3u64].trim().replace("`", "")
+        let rb = std.json.object()
+        let caps = host_re.captures_all(model)
+        if !caps.is_empty() {
+            if role == "scout" { mneed(effort == "claude-code: medium; codex: high", "policy scout requires claude-code medium and codex high efforts")? }
+            let cb = std.json.object(); cb.push("model", jstr(caps[0u64].text(model, 1u64) ?? "")); cb.push("effort", jstr(if role == "scout" { "medium" } else { effort.clone() }))
+            let gb = std.json.object(); gb.push("model", jstr(caps[0u64].text(model, 2u64) ?? "")); gb.push("effort", jstr(if role == "scout" { "high" } else { effort.clone() }))
+            rb.push("claude", cb.finish()); rb.push("gpt", gb.finish())
+        } else {
+            let eb = std.json.object(); eb.push("model", jstr(model))
+            if role == "autoreview" {
+                let risk_b = std.json.object()
+                for part in effort.split(";") { let kv = part.split(":"); if kv.len() == 2u64 { risk_b.push(kv[0u64].trim(), jstr(kv[1u64].trim())) } }
+                eb.push("effortByRisk", risk_b.finish())
+            } else { eb.push("effort", if role == "orchestrator" { std.json.Value.Null } else { jstr(effort) }) }
+            rb.push(if model.starts_with("gpt-") { "gpt" } else { "claude" }, eb.finish())
+        }
+        roles_b.push(role, rb.finish())
+    }
+    mneed(in_roles, "policy role table unavailable")?
+    let fams = std.json.object(); fams.push("gpt", jstr("codex")); fams.push("claude", jstr("claude"))
+    let hf = std.json.object(); hf.push("claude-code", jstr("claude")); hf.push("codex", jstr("gpt"))
+    let root = std.json.object()
+    root.push("families", fams.finish()); root.push("hostFamilies", hf.finish()); root.push("roles", roles_b.finish())
+    root.finish()
+}
+
+pub fn model_policy(pack_root: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    if has_pack_defaults(pack_root) { obj_get(pack_defaults(pack_root)?, "models") ?? empty_obj() } else { policy_table_models(pack_root)? }
+}
+
+pub fn model_choice_role(models_defs: std.json.Value, overrides: Option<std.json.Value>, role: str, engine: str) -> str {
+    if engine != (path_str(models_defs, "families.claude") ?? "") { return role.clone() }
+    let .Some(ov) = overrides else { return role.clone() }
+    if has_path(ov, "$role.model") { return role.clone() }
+    if obj_get(models_defs, "roles") is .Some(roles) {
+        for (name, spec) in obj_entries(roles) {
+            if mono_kit.json_str(spec, "legacyFor") == .Some(role.clone()) && has_path(ov, "$name.model") { return name.clone() }
+        }
+    }
+    role.clone()
+}
+
+pub fn role_scope(config: std.json.Value, role: str, models_defs: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
+    let .Some(models_obj) = obj_get(config, "models") else { return config.clone() }
+    let .Some(overrides) = obj_get(models_obj, "roles") else { return config.clone() }
+    if !overrides.is_object() { return config.clone() }
+    let def_roles = obj_get(models_defs, "roles") ?? empty_obj()
+    let scoped = std.json.object()
+    for (name, val) in obj_entries(overrides) {
+        if name == role || path_str(def_roles, "$name.legacyFor") == .Some(role.clone()) { scoped.push(name, val) }
+    }
+    mono_kit.json_set_field(config.clone(), "models", mono_kit.json_set_field(move models_obj, "roles", scoped.finish())?)?
+}
+
+priv fn val_str(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Str { value } => value.clone(),
+        std.json.Value.Null => "null",
+        std.json.Value.Bool { value } => if value { "true" } else { "false" },
+        std.json.Value.Number { value } => value.text.clone(),
+        _ => v.encode(),
+    }
+}
+
+pub fn resolve_aliases(config: std.json.Value, pack_root: str) -> (std.json.Value, Vec<ResolvedAlias>) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let defaults = pack_defaults(pack_root)?
+    let aliases_map = get_path(defaults, "models.aliases") ?? empty_obj()
+    let families_map = get_path(defaults, "models.families") ?? empty_obj()
+    let def_roles = get_path(defaults, "models.roles") ?? empty_obj()
+    let .Some(models_obj) = obj_get(config, "models") else { return (config.clone(), []) }
+    let .Some(roles_obj) = obj_get(models_obj, "roles") else { return (config.clone(), []) }
+    if !roles_obj.is_object() { return (config.clone(), []) }
+    let has_any = for (_, r) in obj_entries(roles_obj) {
+        if mono_kit.json_str(r, "model") is .Some(m) { if obj_has(aliases_map, m) { break true } }
+    } else { false }
+    if !has_any { return (config.clone(), []) }
+    let found: Vec<ResolvedAlias> = []
+    let next_roles = std.json.object()
+    for (role, route) in obj_entries(roles_obj) {
+        let alias_opt: Option<str> = match mono_kit.json_str(route, "model") {
+            .Some(m) => if route.is_object() && obj_has(aliases_map, m) { .Some(m) } else { .None },
+            .None => .None,
+        }
+        let .Some(alias) = alias_opt else { next_roles.push(role, route); continue }
+        let family = mono_kit.json_str(aliases_map, alias) ?? ""
+        let engine = mono_kit.json_str(families_map, family) ?? ""
+        let has_tr = obj_has(route, "transport")
+        if !has_tr && mono_kit.json_str(route, "engine") is .Some(es) {
+            if std.text.ascii_lower_str(es) == "gpt" && has_path(def_roles, "$role.gpt") {
+                fail mono_kit.err("models: $role: unsupported engine/transport (для моделей GPT вместо \"gpt\" укажите engine: \"codex\")")
+            }
+        }
+        let named_opt: Option<str> = if has_tr {
+            match mono_kit.json_str(route, "transport") { .Some(t) => transport_engine(t), .None => .None }
+        } else {
+            match obj_get(route, "engine") { .Some(ev) => .Some(val_str(ev)), .None => .None }
+        }
+        if named_opt is .Some(named) {
+            if named != engine { fail mono_kit.err("models: $role: $alias names the $family family; engine $named is another family") }
+        }
+        let .Some(pack) = get_path(def_roles, "$role.$family") else {
+            fail mono_kit.err("models: $role: the pack has no $family model for this role")
+        }
+        let pack_model = mono_kit.json_str(pack, "model") ?? ""
+        found.push(ResolvedAlias { role: role.clone(), alias: alias.clone(), family: family.clone(), model: pack_model.clone() })
+        let upd = mono_kit.json_set_field(route.clone(), "model", jstr(pack_model))?
+        if !has_tr { upd = mono_kit.json_set_field(move upd, "engine", jstr(engine))? }
+        if role == "autoreview" {
+            if !obj_has(upd, "effortByRisk") { if obj_get(pack, "effortByRisk") is .Some(ebr) { upd = mono_kit.json_set_field(move upd, "effortByRisk", move ebr)? } }
+        } else if !obj_has(upd, "effort") {
+            if obj_get(pack, "effort") is .Some(ef) { if !ef.is_null() { upd = mono_kit.json_set_field(move upd, "effort", move ef)? } }
+        }
+        next_roles.push(role, upd)
+    }
+    let resolved = mono_kit.json_set_field(config.clone(), "models", mono_kit.json_set_field(move models_obj, "roles", next_roles.finish())?)?
+    (move resolved, move found)
+}
+
+priv fn pick_default_family(spec: std.json.Value, host_family: str, spec_fams: Vec<str>) -> str {
+    let sel = mono_kit.json_str(spec, "hostFamily") ?? (if !obj_has(spec, "defaultFamily") && spec_fams.len() == 2u64 { "same" } else { "" })
+    if sel == "same" { return host_family.clone() }
+    if sel == "other" {
+        for i in 0u64..spec_fams.len() { if spec_fams[i] != host_family { return spec_fams[i].clone() } }
+        return ""
+    }
+    mono_kit.json_str(spec, "defaultFamily") ?? (if !spec_fams.is_empty() { spec_fams[0u64].clone() } else { "" })
+}
+
+priv fn parse_effort_by_risk(val: std.json.Value, engine: str) -> Option<Vec<(str, str)>> {
+    if !val.is_object() || obj_keys(val).len() != 5u64 { return .None }
+    let ebr: Vec<(str, str)> = []
+    for r in RISK_KEYS {
+        let .Some(ef) = mono_kit.json_str(val, r) else { return .None }
+        if !valid_effort(engine, ef) { return .None }
+        ebr.push((r.clone(), ef))
+    }
+    .Some(move ebr)
+}
+
+priv fn default_routes(models: std.json.Value, host: str) -> Map<str, ModelRoute> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let hf = obj_get(models, "hostFamilies") ?? empty_obj()
+    mneed(obj_has(hf, host), "unsupported idea-helper host")?
+    let host_family = mono_kit.json_str(hf, host) ?? ""
+    let families_obj = obj_get(models, "families") ?? empty_obj()
+    let all_fams = obj_keys(families_obj)
+    let defaults = Map.new<str, ModelRoute>()
+    for (role, spec) in obj_entries(obj_get(models, "roles") ?? empty_obj()) {
+        let spec_fams: Vec<str> = []
+        for f in all_fams { if obj_has(spec, f) { spec_fams.push(f.clone()) } }
+        let family = pick_default_family(spec, host_family, spec_fams)
+        let entry = obj_get(spec, family) ?? std.json.Value.Null
+        let engine = mono_kit.json_str(families_obj, family) ?? ""
+        let model = mono_kit.json_str(entry, "model") ?? ""
+        mneed(entry.is_object() && native_provider(engine).is_some() && !model.is_empty(), "policy role unavailable: $role")?
+        let prov = Provider { id: native_provider(engine) ?? "", endpoint: .None }
+        if role == "autoreview" {
+            let ebr_opt = parse_effort_by_risk(obj_get(entry, "effortByRisk") ?? std.json.Value.Null, engine)
+            mneed(ebr_opt.is_some(), "policy autoreview route invalid")?
+            defaults.insert(role.clone(), ModelRoute { engine, model, effort: .None, effort_by_risk: ebr_opt, provider: prov, credential_env: .None, overridden: false })
+        } else {
+            let ef = obj_get(entry, "effort") ?? std.json.Value.Null
+            let ok = if role == "orchestrator" { ef.is_null() } else { match ef.as_str() { .Some(s) => valid_effort(engine, s), .None => false } }
+            mneed(ok, "policy effort unavailable: $role")?
+            defaults.insert(role.clone(), ModelRoute { engine, model, effort: ef.as_str(), effort_by_risk: .None, provider: prov, credential_env: .None, overridden: false })
+        }
+    }
+    defaults
+}
+
+priv fn review_families(roles: Map<str, ModelRoute>, legacy_pins: bool) needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    for role in REVIEW_ROUND_ROLES {
+        let .Some(r) = roles.lookup(role) else { continue }
+        if !legacy_pins && r.engine == "antigravity" && is_short_claude_model(r.model) {
+            fail mono_kit.err(mono_kit.redact_error("$role (${r.model}): модель другой семьи, выбран Antigravity"))
+        }
+        let exp: Option<str> = if r.engine == "antigravity" { .Some(r.engine.clone()) } else { review_engine(r.model) }
+        mneed(exp.is_some(), "$role: model ${r.model} on engine ${r.engine} is of no known review family; name a gpt-… model, a claude-… model, a Claude alias or a gemini-… model")?
+        mneed(r.engine == (exp ?? ""), "$role: model ${r.model} does not run on engine ${r.engine}; set engine to ${exp ?? ""}, or name a model for ${r.engine}")?
+        mneed(r.provider.id == (native_provider(r.engine) ?? "") && r.provider.endpoint.is_none() && r.credential_env.is_none(),
+            "$role: model ${r.model} on engine ${r.engine} requires the native subscription; remove provider")?
+    }
+}
+
+priv fn resolve_override_route(role: str, spec: std.json.Value, ov: std.json.Value, has_ov: bool, def_route: ModelRoute, models: std.json.Value, overrides: std.json.Value, legacy_pins: bool) -> Option<ModelRoute> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let fams = obj_get(models, "families") ?? empty_obj()
+    let def_eng = def_route.engine
+    let ov_model = mono_kit.json_str(ov, "model")
+    let is_claude = match ov_model {
+        .Some(m) => m.starts_with("claude-") || is_short_claude_model(m) || path_str(spec, "claude.model") == .Some(m.clone()),
+        .None => false,
+    }
+    let keeps_claude = def_eng == (mono_kit.json_str(fams, "claude") ?? "") && (if obj_has(ov, "model") { is_claude } else { path_str(ov, "provider.id") == native_provider(def_eng) })
+    let impl_eng = if mono_kit.json_str(spec, "hostFamily") == .Some("other") && (obj_has(ov, "model") || obj_has(ov, "provider")) && !keeps_claude {
+        mono_kit.json_str(fams, mono_kit.json_str(spec, "defaultFamily") ?? "") ?? def_eng.clone()
+    } else if (str_in(role, REVIEW_ROUND_ROLES) || def_eng == "antigravity") && ov_model.is_some() {
+        review_engine(ov_model ?? "") ?? def_eng.clone()
+    } else { def_eng.clone() }
+    let engine_opt: Option<str> = if !obj_has(ov, "transport") {
+        if obj_has(ov, "engine") { mono_kit.json_str(ov, "engine") } else { .Some(impl_eng) }
+    } else {
+        match mono_kit.json_str(ov, "transport") { .Some(t) => transport_engine(t), .None => .None }
+    }
+    let engine = engine_opt ?? ""
+    let family: Option<str> = for (fnm, fv) in obj_entries(fams) { if fv.as_str() == .Some(engine.clone()) { break .Some(fnm.clone()) } } else { .None }
+    let pack_opt: Option<std.json.Value> = match family { .Some(f) => obj_get(spec, f), .None => .None }
+    let extra: Vec<str> = if obj_get(spec, "extraEngines") is .Some(ee) { arr_strs(ee) ?? [] }
+        else if obj_has(spec, "defaultFamily") { [] }
+        else if role == "autoreview" { ["codex"] }
+        else if str_in(role, REVIEW_ROUND_ROLES) { let l: Vec<str> = []; for (_, v) in obj_entries(fams) { if v.as_str() is .Some(s) { l.push(s) } }; l }
+        else { [] }
+    let is_gpt = match mono_kit.json_str(ov, "engine") { .Some(s) => std.text.ascii_lower_str(s) == "gpt", .None => false }
+    let hint = if !obj_has(ov, "transport") && is_gpt && (obj_has(spec, "gpt") || str_in("codex", extra.view_of())) { " (для моделей GPT вместо \"gpt\" укажите engine: \"codex\")" } else { "" }
+    mneed(pack_opt.is_some() || (!engine.is_empty() && str_in(engine, extra.view_of())), "$role: unsupported engine/transport$hint")?
+    if !has_ov && family != .Some("claude") { return .None }
+    let model_role = model_choice_role(models, .Some(overrides.clone()), role, engine)
+    if !has_ov && model_role == role { return .None }
+    mneed((obj_has(spec, "defaultFamily") && pack_opt.is_some()) || engine == def_eng || ov_model.is_some(), "$role: changing engine requires model")?
+    let pack_model: Option<std.json.Value> = match pack_opt { .Some(p) => obj_get(p, "model"), .None => .None }
+    let chosen_val = get_path(overrides, "$model_role.model") ?? pack_model ?? jstr(def_route.model)
+    check_token(.Some(chosen_val.clone()), "$role.model")?
+    let model = chosen_val.as_str() ?? ""
+    let effort_opt: Option<str> = .None
+    let ebr_opt: Option<Vec<(str, str)>> = .None
+    if role == "autoreview" {
+        mneed(!obj_has(ov, "effort"), "$role: use effortByRisk")?
+        let ebr_val = if obj_has(ov, "effortByRisk") { obj_get(ov, "effortByRisk") ?? std.json.Value.Null }
+            else if engine == def_eng {
+                let b = std.json.object()
+                if def_route.effort_by_risk is .Some(de) { for i in 0u64..de.len() { b.push(de[i].0, jstr(de[i].1)) } }
+                b.finish()
+            } else { std.json.Value.Null }
+        check_fields(ebr_val, RISK_KEYS, "$role.effortByRisk")?
+        ebr_opt = parse_effort_by_risk(ebr_val, engine)
+        mneed(ebr_opt.is_some(), "$role: unsupported effort or missing risk escalation")?
+    } else {
+        mneed(!obj_has(ov, "effortByRisk"), "$role: effortByRisk is reviewer-only")?
+        let inherited: Option<str> = if engine == "antigravity" && model.starts_with("claude-") { .Some("high") }
+            else { match pack_opt { .Some(p) => match mono_kit.json_str(p, "effort") { .Some(e) => .Some(e), .None => def_route.effort.clone() }, .None => def_route.effort.clone() } }
+        let named: Option<str> = if !legacy_pins && engine == "antigravity" && !obj_has(ov, "effort") { resolve_agy_effort(model, .None)? } else { .None }
+        effort_opt = if obj_has(ov, "effort") { mono_kit.json_str(ov, "effort") } else if named.is_some() { named } else { inherited }
+        mneed(match effort_opt { .Some(s) => valid_effort(engine, s), .None => false }, "$role: unsupported effort")?
+    }
+    let native = native_provider(engine) ?? ""
+    let prov_in = obj_get(ov, "provider") ?? { let pb = std.json.object(); pb.push("id", jstr(native)); pb.push("endpoint", std.json.Value.Null); pb.push("credentialEnv", std.json.Value.Null); pb.finish() }
+    let (provider, credential_env) = provider_for(prov_in, engine, role)?
+    if role == "second-voice" { mneed(provider.id == native && provider.endpoint.is_none(), "$role: requires a native $engine route")? }
+    .Some(ModelRoute { engine, model, effort: effort_opt, effort_by_risk: ebr_opt, provider, credential_env, overridden: true })
+}
+
+pub fn validate_models(config_in: std.json.Value, pack_root: str, host: str = "codex", reviewer_role: str = "autoreview", legacy_pins: bool = false) -> Map<str, ModelRoute> needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    mneed(reviewer_role == "autoreview" || reviewer_role == "code-review", "unsupported reviewer pairing role")?
+    mneed(config_in.is_object(), "config must be an object")?
+    let models = model_policy(pack_root)?
+    let defaults = default_routes(models, host)?
+    let roles = defaults.clone()
+    if !obj_has(config_in, "models") {
+        if reviewer_role == "code-review" { review_families(roles, legacy_pins)? }
+        return roles
+    }
+    let sec_re = mono_kit.compile_re("(?i)api.?key|token|secret|password|credential|authorization")?
+    let decl_re = mono_kit.compile_re("^(?:models\\.roles\\.[^.]+\\.provider|models\\.pairingAccepted\\.[0-9]+\\.(?:producer|reviewer(?:\\.checker)?))$")?
+    check_cred_walk(obj_get(config_in, "models") ?? std.json.Value.Null, "models", sec_re, decl_re)?
+    let uses_alias = match get_path(config_in, "models.roles") {
+        .Some(rs) => for (_, rt) in obj_entries(rs) { if mono_kit.json_str(rt, "model") is .Some(m) { if str_in(m, MODEL_ALIASES) { break true } } } else { false },
+        .None => false,
+    }
+    let config = if uses_alias {
+        mneed(has_pack_defaults(pack_root), "a model alias needs a pack with scripts/settings-defaults.json; name the model or update the pack")?
+        let (res, _) = resolve_aliases(config_in, pack_root)?
+        res
+    } else { config_in.clone() }
+    let models_cfg = obj_get(config, "models") ?? std.json.Value.Null
+    check_fields(models_cfg, ["roles", "pairingAccepted"], "models")?
+    let def_roles_obj = obj_get(models, "roles") ?? empty_obj()
+    let overrides = obj_get(models_cfg, "roles") ?? std.json.Value.Null
+    check_fields(overrides, obj_keys(def_roles_obj).view_of(), "roles")?
+    for (role, ov) in obj_entries(overrides) {
+        mneed(role != "orchestrator" && (role != "second-voice-alt" || has_path(def_roles_obj, "$role.legacyFor")), "role $role cannot be overridden")?
+        check_fields(ov, ["engine", "transport", "model", "effort", "effortByRisk", "provider"], role)?
+        for (_, v) in obj_entries(ov) { mneed(!v.is_null(), "$role: null override field")? }
+        mneed(!(obj_has(ov, "engine") && obj_has(ov, "transport")), "$role: choose engine or transport")?
+    }
+    for (role, spec) in obj_entries(def_roles_obj) {
+        let .Some(def_route) = defaults.lookup(role) else { continue }
+        if resolve_override_route(role, spec, obj_get(overrides, role) ?? empty_obj(), obj_has(overrides, role), def_route, models, overrides, legacy_pins)? is .Some(route) {
+            roles.insert(role.clone(), route)
+        }
+    }
+    if obj_has(models_cfg, "pairingAccepted") { mneed((obj_get(models_cfg, "pairingAccepted") ?? std.json.Value.Null).is_array(), "pairingAccepted must be an array")? }
+    if reviewer_role == "code-review" { review_families(roles, legacy_pins)? }
+    roles
+}
+
+pub fn role_route(role: str, config: std.json.Value, pack_root: str, host: str = "codex", reviewer_role: Option<str> = .None) -> ModelRoute needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let (resolved, _) = resolve_aliases(config, pack_root)?
+    let rev = reviewer_role ?? (if str_in(role, REVIEW_ROUND_ROLES) { "code-review" } else { "autoreview" })
+    let routes = validate_models(resolved, pack_root, host, rev, false)?
+    let .Some(route) = routes.lookup(role) else { fail mono_kit.err("models: unknown role $role") }
+    route
+}
+
+priv fn compute_resolved(role: str, config: std.json.Value, host: str, pack_root: str, digest_val: str, legacy_pins: bool) -> ResolvedRole needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let rev = if str_in(role, REVIEW_ROUND_ROLES) { "code-review" } else { "autoreview" }
+    let routes = validate_models(config, pack_root, host, rev, legacy_pins)?
+    let .Some(route) = routes.lookup(role) else { fail mono_kit.err("models: unknown role $role") }
+    let fp = std.json.object(); fp.push("route", route.to_json()); fp.push("configDigest", jstr(digest_val))
+    ResolvedRole { route, fingerprint: mono_kit.digest_json(fp.finish()) }
+}
+
+pub fn resolve_role(role: str, config: std.json.Value, opts: ResolveRoleOptions) -> ResolvedRole needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let host = opts.host ?? (if role == "second-voice" { "claude-code" } else { "codex" })
+    let digest_val = opts.config_digest ?? mono_kit.digest_json(config)
+    if opts.legacy_pins is .Some(lp) { return compute_resolved(role, config, host, opts.pack_root, digest_val, lp)? }
+    let current = try compute_resolved(role, config, host, opts.pack_root, digest_val, false)
+    if opts.pinned_fingerprint is .Some(pinned) {
+        if match current { .Ok(r) => r.fingerprint != pinned, .Err(_) => true } {
+            if (try compute_resolved(role, config, host, opts.pack_root, digest_val, true)) is .Ok(leg) {
+                if leg.fingerprint == pinned { return leg }
+            }
+        }
+    }
+    match move current { .Ok(r) => r, .Err(e) => fail e }
+}

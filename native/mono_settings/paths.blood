@@ -1,0 +1,184 @@
+namespace mono_settings
+
+pub const SETTINGS_DEFAULTS_FILE: str = "scripts/settings-defaults.json"
+pub const CONFIG_FILE: str = ".agents/mono.config.json"
+pub const CHOICES_FILE: str = ".agents/mono.choices.json"
+pub const OLD_CONFIG_FILE: str = ".agents/mono-workflow.config.json"
+pub const OLD_CHOICES_FILE: str = ".agents/mono-workflow.choices.json"
+pub const SETTINGS_HOSTS: [str; 2] = ["claude-code", "codex"]
+pub const CHAT_HOSTS: [str; 3] = ["claude-code", "codex", "antigravity"]
+pub const KNOWN_SECTIONS: [str; 23] = [
+    "schemaVersion", "projectName", "linearTeam", "languages", "artifactRoots",
+    "workflows", "orchestration", "models", "qa", "landing", "deploy", "design",
+    "linearEstimates", "projectLabels", "issueOnlyLane", "ideaGate", "researchGate",
+    "discoveryGate", "polishGate", "qaAuth", "prerequisites", "deployApproval", "landWorkflow",
+]
+
+@derive(std.Eq, std.Show)
+pub struct DeprecatedField { pub field: str, pub kind: str }
+
+@derive(std.Eq, std.Show)
+pub struct UnknownSection { pub field: str, pub file: str, pub suggestion: Option<str> }
+
+priv fn basename(file: str) -> str { (try std.path.file_name_in(.Posix, file)).ok() ?? "" }
+priv fn dirname(file: str) -> str { (try std.path.parent_in(.Posix, file)).ok() ?? "." }
+pub fn is_config_name(file: str) -> bool { let b = basename(file); b == "mono.config.json" || b == "mono-workflow.config.json" }
+
+pub fn config_file(repo: str) -> str needs { std.sys.Fs } {
+    let cur = std.path.join_in(.Posix, repo, CONFIG_FILE)
+    if mono_kit.exists_follow(cur) { return cur }
+    let old = std.path.join_in(.Posix, repo, OLD_CONFIG_FILE)
+    if mono_kit.exists_follow(old) { old } else { cur }
+}
+
+pub fn settings_file(file: str) -> str needs { std.sys.Fs } {
+    if !is_config_name(file) { return file.clone() }
+    let base = basename(file)
+    let prefix = file[0u64..(file.len() - base.len())]
+    for name in ["mono.config.json", "mono-workflow.config.json"] {
+        let cand = "$prefix$name"
+        if mono_kit.exists_follow(cand) { return cand }
+    }
+    file.clone()
+}
+
+pub fn same_settings_file(a: str, b: str) -> bool needs { std.sys.Fs } { settings_file(a) == settings_file(b) }
+
+pub fn config_repo(file: str) -> Option<str> {
+    if !is_config_name(file) || basename(dirname(file)) != ".agents" { return .None }
+    .Some(dirname(dirname(file)))
+}
+
+pub fn choices_file_of(file: str) -> Option<str> {
+    let dir = dirname(file)
+    match basename(file) {
+        "mono.config.json" => .Some(std.path.join_in(.Posix, dir, "mono.choices.json")),
+        "mono-workflow.config.json" => .Some(std.path.join_in(.Posix, dir, "mono-workflow.choices.json")),
+        _ => .None,
+    }
+}
+
+pub fn choices_beside(file: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let .Some(cf) = choices_file_of(settings_file(file)) else { return .None }
+    if mono_kit.exists_follow(cf) { .Some(read_json_file(cf)?) } else { .None }
+}
+
+pub fn read_config_file(file: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    read_json_file(settings_file(file))?
+}
+
+pub fn read_merged_config(file: str) -> (std.json.Value, Option<std.json.Value>, std.json.Value) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let raw = read_config_file(file)?
+    let choices = choices_beside(file)?
+    let merged = match choices { .Some(ch) => overlay_choices(raw, ch)?, .None => raw.clone() }
+    (move raw, move choices, move merged)
+}
+
+pub fn has_pack_defaults(pack_root: str) -> bool needs { std.sys.Fs } { mono_kit.exists_follow(std.path.join_in(.Posix, pack_root, SETTINGS_DEFAULTS_FILE)) }
+pub fn pack_defaults(pack_root: str) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } { read_json_file(std.path.join_in(.Posix, pack_root, SETTINGS_DEFAULTS_FILE))? }
+
+pub fn resolve_pack_root(explicit: Option<str> = .None) -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    if explicit is .Some(r) { return mono_kit.resolve_abs(r)? }
+    for env_key in ["MONO_PACK_ROOT", "MONO_BOUND_PACK_ROOT"] {
+        if std.sys.Env.var(env_key) is .Some(v) {
+            let t = v.trim()
+            if !t.is_empty() && has_pack_defaults(t) { return mono_kit.resolve_abs(t)? }
+        }
+    }
+    if std.os.argv0_bytes() is .Some(raw_bytes) {
+        if (try raw_bytes.to_str()) is .Ok(argv0) {
+            if argv0.contains("/") {
+                let res = std.sys.Fs.resolve(argv0) catch { std.sys.IoError { .. } => std.path.normalize_in(.Posix, argv0) }
+                if (try std.path.parent_in(.Posix, res)) is .Ok(exe_dir) {
+                    if has_pack_defaults(exe_dir) { return exe_dir }
+                    if (try std.path.parent_in(.Posix, exe_dir)) is .Ok(pdir) { if has_pack_defaults(pdir) { return pdir } }
+                }
+            }
+        }
+    }
+    if mono_kit.find_repo_root(.None, ".") is .Some(root) { if has_pack_defaults(root) { return root } }
+    fail mono_kit.err("pack root not found (expected $SETTINGS_DEFAULTS_FILE); set MONO_PACK_ROOT or pass --pack-root")
+}
+
+pub fn settings_hosts(defaults: std.json.Value) -> Vec<str> {
+    let hf = get_path(defaults, "models.hostFamilies") ?? empty_obj()
+    let out: Vec<str> = []
+    for i in 0u64..3u64 { if obj_has(hf, CHAT_HOSTS[i]) { out.push(CHAT_HOSTS[i].clone()) } }
+    out
+}
+
+pub fn deprecated_fields(config: std.json.Value, defaults: std.json.Value) -> Vec<DeprecatedField> {
+    let found: Vec<DeprecatedField> = []
+    for kind in ["warn", "silent", "humanText"] {
+        if get_path(defaults, "deprecatedFields.$kind") is .Some(list) {
+            if arr_strs(list) is .Some(fields) {
+                for f in fields { if has_path(config, f) { found.push(DeprecatedField { field: f.clone(), kind: kind.clone() }) } }
+            }
+        }
+    }
+    found
+}
+
+pub fn is_old_shape(config: std.json.Value, defaults: std.json.Value) -> bool {
+    for entry in deprecated_fields(config, defaults) { if entry.kind != "humanText" { return true } }
+    false
+}
+
+priv fn char_codes_lower(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in std.text.ascii_lower_str(s).chars() { let cp: u32 = ch; out.push(cp) }
+    out
+}
+
+priv fn edit_distance(left: str, right: str) -> u64 {
+    let a = char_codes_lower(left)
+    let b = char_codes_lower(right)
+    let row: Vec<u64> = []
+    for j in 0u64..(b.len() + 1u64) { row.push(j) }
+    for i in 1u64..(a.len() + 1u64) {
+        let next: Vec<u64> = [i]
+        for j in 1u64..(b.len() + 1u64) {
+            let cost = if a[i - 1u64] == b[j - 1u64] { 0u64 } else { 1u64 }
+            next.push(std.num.min(std.num.min(row[j] + 1u64, next[j - 1u64] + 1u64), row[j - 1u64] + cost))
+        }
+        row = move next
+    }
+    row[b.len()]
+}
+
+pub fn suggest_section(name: str, known: Vec<str>) -> Option<str> {
+    let n = char_codes_lower(name).len()
+    let best: Option<str> = .None
+    let best_d: u64 = 999_999u64
+    for i in 0u64..known.len() {
+        let d = edit_distance(name, known[i])
+        if d == 0u64 { return .Some(known[i].clone()) }
+        if n >= 4u64 && d <= 2u64 && d < best_d { best = .Some(known[i].clone()); best_d = d }
+    }
+    best
+}
+
+pub fn section_label(field: str) -> str { if has_control_char(field) { std.json.encode(field) } else { field.clone() } }
+
+pub fn unknown_sections(config: std.json.Value, choices: Option<std.json.Value>, defaults: std.json.Value) -> Vec<UnknownSection> {
+    let known: Vec<str> = []
+    let seen = Set.new<str>()
+    for i in 0u64..23u64 { let _ = seen.insert(KNOWN_SECTIONS[i].clone()); known.push(KNOWN_SECTIONS[i].clone()) }
+    if obj_get(defaults, "deprecatedFields") is .Some(dep) {
+        for (_, list) in obj_entries(dep) {
+            if arr_strs(list) is .Some(fields) {
+                for f in fields { let top = f.split(".")[0u64].clone(); if seen.insert(top.clone()) { known.push(move top) } }
+            }
+        }
+    }
+    let found: Vec<UnknownSection> = []
+    let pairs: Vec<(str, Option<std.json.Value>)> = [("config", .Some(config.clone())), ("choices", choices.clone())]
+    for p in move pairs {
+        let .Some(val) = p.1 else { continue }
+        if !val.is_object() { continue }
+        for k in obj_keys(val) {
+            if !seen.contains(k) { found.push(UnknownSection { field: k.clone(), file: p.0.clone(), suggestion: suggest_section(k, known) }) }
+        }
+    }
+    found
+}
