@@ -152,10 +152,16 @@ test("MONO-1526: killing only the parent (SIGKILL and SIGTERM) stops the verific
   const f = makeFixture(t, {
     "hang.mjs": `
       import fs from "node:fs";
+      import path from "node:path";
       import { spawn } from "node:child_process";
       const pidFile = process.argv[2];
       const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
-      fs.writeFileSync(pidFile, JSON.stringify({ wrapperPid: process.ppid, testPid: process.pid, childPid: child.pid }));
+      fs.writeFileSync(pidFile, JSON.stringify({
+        wrapperPid: process.ppid,
+        testPid: process.pid,
+        childPid: child.pid,
+        runTmp: path.dirname(process.env.HOME),
+      }));
       setInterval(() => {}, 1000);
     `,
   });
@@ -186,6 +192,9 @@ test("MONO-1526: killing only the parent (SIGKILL and SIGTERM) stops the verific
         try { process.kill(-info.wrapperPid, "SIGKILL"); } catch {}
         for (const pid of [info.wrapperPid, info.testPid, info.childPid]) {
           try { process.kill(pid, "SIGKILL"); } catch {}
+        }
+        if (typeof info.runTmp === "string" && path.basename(info.runTmp).startsWith("mono-verify-")) {
+          fs.rmSync(info.runTmp, { recursive: true, force: true });
         }
       }
     });

@@ -21,7 +21,6 @@ import { CHOICES_FILE, choicesFileOf, configFile, duplicateConfigWarning, GREPTI
 import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
 import { claudeProfiles, codexInstalledFromEntries, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
 import { agyPlaceDir, CODEX_LIST_TIMEOUT_MS, codexEntriesWithMeta, isTimeoutError } from './pack-catalog.mjs';
-import { attemptState } from './legacy-workers.mjs';
 import { ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { validateConfig } from './project-config.mjs';
@@ -123,21 +122,16 @@ const sameSettingsInput = input =>
 // evaluate the same snapshot without repeating Codex/Antigravity/process probes.
 function collectReadersInventory({ repo, config, home = os.homedir(), env = process.env, root = null, host = {},
   codexTimeoutMs = CODEX_LIST_TIMEOUT_MS, codexRetries = 1, codexSlowMs = 0, checkAbsentDev = true } = {}) {
-  const h = { processes: processTable, cwdOf, installed, profiles: claudeProfiles, copies: pluginCopies, attemptState, ...host };
+  const h = { processes: processTable, cwdOf, installed, profiles: claudeProfiles, copies: pluginCopies, ...host };
   const earlyWaits = [], installItems = [], processWaits = [], warnings = [], unfinishedAttempts = [], sessions = [];
   const pushUnique = (list, text) => { if (!list.includes(text)) list.push(text); };
   const inside = (file, dir) => typeof file === 'string' && (file === dir || file.startsWith(dir + path.sep));
   // The product's folders: the checkout and its worktrees.
   const places = [path.resolve(repo)];
   try { places.push(...productWorktrees(repo)); } catch (error) { pushUnique(earlyWaits, error.message); }
-  // The product's registry: attempts that have not landed, and the profiles of their pack folders.
+  // The product's registry root for recorded installation places.
   const product = productId(config);
   const registryRoot = root ?? (product ? productFolder(path.join(stateRoot(env), 'orchestrator'), product) : null);
-  let workers = {};
-  if (registryRoot && fs.existsSync(path.join(registryRoot, 'workers.json'))) {
-    try { workers = readJson(path.join(registryRoot, 'workers.json')); if (!object(workers)) throw new Error('not an object'); }
-    catch (error) { pushUnique(earlyWaits, `реестр попыток ${registryRoot} не прочитан: ${error.message}`); workers = {}; }
-  }
   const claudeDirs = new Set([path.join(home, '.claude')]);
   if (env.CLAUDE_CONFIG_DIR) claudeDirs.add(path.resolve(env.CLAUDE_CONFIG_DIR));
   try { for (const dir of h.profiles(home)) claudeDirs.add(dir); } catch (error) { pushUnique(earlyWaits, `профили Claude не прочитаны: ${error.message}`); }
@@ -151,18 +145,6 @@ function collectReadersInventory({ repo, config, home = os.homedir(), env = proc
         for (const place of installRecord(path.join(installDir, name)).places ?? []) if (path.isAbsolute(place?.place ?? ''))
           (place.kind === 'codex' ? codexHomes : place.kind === 'agy' ? agyHomes : claudeDirs).add(place.place);
     } catch (error) { pushUnique(earlyWaits, `записи установки ${installDir} не прочитаны: ${error.message}`); }
-  }
-  for (const [key, entry] of Object.entries(workers)) {
-    const at = typeof entry?.packRoot === 'string' ? entry.packRoot.indexOf(`${path.sep}plugins${path.sep}cache${path.sep}`) : -1;
-    if (at > 0) claudeDirs.add(entry.packRoot.slice(0, at));
-    let state;
-    try { state = h.attemptState(registryRoot, entry, config).state; } catch { state = 'active'; }
-    if (state === 'landed') continue;
-    unfinishedAttempts.push({
-      name: `${entry?.issue ?? key} a${entry?.attempt ?? '?'}`,
-      packRoot: entry?.packRoot,
-      packVersion: entry?.packVersion,
-    });
   }
   // (a) installations of the plugin.
   const claudePlaces = [...claudeDirs].filter(dir => fs.existsSync(dir));

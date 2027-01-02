@@ -165,7 +165,7 @@ test('«сменится с X на Y» only against another pack with the defaul
     const defaultsFile = path.join(next, 'scripts/settings-defaults.json'), edited = JSON.parse(fs.readFileSync(defaultsFile, 'utf8'));
     edited.models.roles['code-review'].claude.model = nextReviewer;
     edited.models.roles.qa.claude.effort = 'xhigh';
-    edited.delivery.hostVerificationDarwinUserTemp = true;
+    edited.qa.seats = 2;
     edited.delivery.hostVerification = false;
     fs.writeFileSync(defaultsFile, JSON.stringify(edited));
     // A pack from before the defaults file: no comparison line at all.
@@ -174,7 +174,7 @@ test('«сменится с X на Y» only against another pack with the defaul
     const changed = show('--config', file, '--to', next);
     assert.equal(changed.status, 0, changed.stderr);
     assert.ok(changed.stdout.includes(`Ревьюер кода: ${model('code-review', 'claude')}, глубина ${effort('code-review', 'claude')}, следует за паком; модель сменится с ${model('code-review', 'claude')} на ${nextReviewer}`), changed.stdout);
-    assert.ok(changed.stdout.includes('Доставка, hostVerificationDarwinUserTemp: false, следует за паком, сменится с false на true'), changed.stdout);
+    assert.ok(changed.stdout.includes('Места продукта на симуляторах: 1, следует за паком, сменится с 1 на 2'), changed.stdout);
     // Pinned by the product: no change line.
     assert.ok(changed.stdout.includes('Доставка, hostVerification: true, закреплено продуктом\n'), changed.stdout);
     assert.ok(changed.stdout.includes(`Тестировщик (модель): ${model('qa', 'claude')}, глубина ${effort('qa', 'claude')}, следует за паком; глубина сменится с ${effort('qa', 'claude')} на xhigh`), changed.stdout);
@@ -855,7 +855,7 @@ test('MONO-1478 r1: broken product worker-default alias with profile fix, withou
       active: 'fix', previous: null,
       profiles: { fix: { roles: { 'worker-default': { engine: 'codex', model: 'gpt-latest' } } } },
     }));
-    const { config: reviewCfg1 } = runtime.attemptModelConfig(repo, baseSha1, { personalRoles: { 'worker-default': { engine: 'codex', model: 'gpt-latest' } }, packRoot: own });
+    const { config: reviewCfg1 } = runtime.layPersonalRoles({ raw: brokenWorkerCfg, merged: brokenWorkerCfg }, { 'worker-default': { engine: 'codex', model: 'gpt-latest' } }, own);
     const rev1 = {
       'code-review': runtime.resolveRole('code-review', reviewCfg1, { packRoot: own }),
       'code-review-checker': runtime.resolveRole('code-review-checker', reviewCfg1, { packRoot: own }),

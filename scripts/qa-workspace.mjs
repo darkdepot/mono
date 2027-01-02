@@ -11,6 +11,7 @@ import { withTaskMutex } from './qa-mutex.mjs';
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/, HEAD_RE = /^[a-f0-9]{40}$/, COPY_NAME_RE = /^[a-z0-9-]+$/;
 const RUN_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export const WORKSPACE_FILE_RE = /^workspace-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json$/;
+export const QA_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 const SCOPES = ['task', 'project'], MODES = ['ship', 'given-version', 'main-final'];
 
 const need = (ok, message) => { if (!ok) throw new Error(message); };
@@ -162,7 +163,50 @@ export function createQaCopy({ root, issue, head, base, mode, scope = 'task', la
       fs.renameSync(partial, copy);
     });
   } catch (error) { try { fs.rmSync(partial, { recursive: true, force: true }); } catch {} throw error; }
+  try { sweepExpiredQaWorkspaces({ root: realRoot }); } catch {}
   return { workspace, copy, checkedHead, evidence, launchId: runId };
+}
+
+const isOlderThanQaKeep = (target, nowMs = Date.now()) => {
+  const st = safeLstat(target);
+  return Boolean(st) && nowMs - st.mtimeMs >= QA_KEEP_MS;
+};
+const dirNames = dir => { try { return fs.readdirSync(dir).sort(); } catch { return []; } };
+
+export function sweepExpiredQaWorkspaces({ root, nowMs = Date.now(), busy } = {}) {
+  if (typeof root !== 'string' || !path.isAbsolute(root)) return [];
+  let realRoot;
+  try { realRoot = fs.realpathSync(root); } catch { return []; }
+  const qaRoot = path.join(realRoot, 'qa');
+  const candidates = [];
+  for (const issue of dirNames(qaRoot)) {
+    if (!KEY_RE.test(issue)) continue;
+    const issueDir = path.join(qaRoot, issue);
+    for (const head of dirNames(issueDir)) {
+      if (!HEAD_RE.test(head)) continue;
+      const headDir = path.join(issueDir, head);
+      for (const name of dirNames(headDir)) {
+        const match = WORKSPACE_FILE_RE.exec(name);
+        if (!match) continue;
+        const launchId = match[1];
+        const recordFile = path.join(headDir, name);
+        let data;
+        try { data = JSON.parse(fs.readFileSync(recordFile, 'utf8')); } catch { continue; }
+        const target = typeof data?.path === 'string' ? currentName(data.path) : null;
+        if (target && safeLstat(target) && (!isOlderThanQaKeep(target, nowMs) || !isOlderThanQaKeep(recordFile, nowMs))) continue;
+        if (!target && !isOlderThanQaKeep(recordFile, nowMs)) continue;
+        candidates.push({ issue, head, scope: data?.scope, launchId });
+      }
+    }
+  }
+  if (!candidates.length) return [];
+  const snapshot = busy === undefined ? readBusySnapshot() : busy;
+  const rows = [];
+  for (const item of candidates) {
+    const row = cleanQaWorkspace({ root: realRoot, ...item, busy: snapshot });
+    if (row) rows.push(row);
+  }
+  return rows;
 }
 
 export function cleanQaWorkspace({ root, issue, head, scope, launchId, busy } = {}) {

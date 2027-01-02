@@ -10,9 +10,7 @@ import { readProductCatalogs, recordProductCatalog } from './decision-storage.mj
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { atomicJson, canonical, currentBootUuid, mkdtempNoIndex, readJson, requireWorkingGit, sanitizeUrlCredentials, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, processGroupOf, isMain, isSameOrAncestorPath, resolvedLocation, withWorkingGitPath } from './runtime.mjs';
-import { isBenchRoot, inspectBenchRoot, isProcessStillLive, watcherScriptIndex, updateBlockers, verifyQuiescence, readSystemArgv } from './verify-pack-state.mjs';
-import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
-import { isLiveRegisteredWorker, readRegistrySafe } from './legacy-workers.mjs';
+import { isBenchRoot, inspectBenchRoot, isProcessStillLive, readSystemArgv, verifyQuiescence } from './verify-pack-state.mjs';
 import { hostGroupState, hostRunsInProgress } from './host-verification.mjs';
 import { configFile, readConfigFile, readGateConfig, settingsFile, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
@@ -760,12 +758,10 @@ function publishToReleaseStore(options, expectedRelease, entryTargets = {}) {
   };
 }
 
-// A started task keeps reading its pack folder: a registered worker, or a Codex chat that is not archived.
+// A started Codex chat keeps reading its pack folder until archived.
 function taskUsingCodexCache(place, cache, options) {
   // `mono` may be a link to a folder outside the marketplace section, so it is checked on its own.
   const folders = [path.join(cache, 'mono'), cache];
-  const blocker = folders.flatMap(folder => updateBlockers(folder, options.productsRoot ?? path.dirname(options.root)).blockers)[0];
-  if (blocker) return blocker.issue;
   const bindings = bindingsRootDir(options.home), sessions = path.join(place, 'sessions');
   if (!fs.existsSync(bindings) || !fs.existsSync(sessions)) return null;
   const chats = fs.readdirSync(sessions, { recursive: true });
@@ -845,200 +841,11 @@ function installCodexViaReleaseStore(codexPlaces, { options, expected, releaseSt
   return updated;
 }
 
-const ONE_SHOT_WATCHER_FLAGS = new Set(['--once', '--help', '-h', '--version', '-v']);
-
-function parseWatcherCommandFlags(argv, command, { requireNode = true } = {}) {
-  const tokens = Array.isArray(argv) && argv.length
-    ? argv
-    : String(command ?? '').trim().split(/\s+/).filter(Boolean);
-  const scriptIdx = watcherScriptIndex(tokens, { requireNode });
-  if (scriptIdx < 0) return null;
-  const watcherArgs = tokens.slice(scriptIdx + 1);
-  // Never treat one-shot invocations (`--once`, `--help`, etc.) as persistent watchers!
-  if (watcherArgs.some(tok => ONE_SHOT_WATCHER_FLAGS.has(tok) || tok.startsWith('--once='))) {
-    return null;
-  }
-  let watchRoot = null;
-  let watchConfig = null;
-  for (let i = 0; i < watcherArgs.length; i++) {
-    const tok = watcherArgs[i];
-    if (tok === '--root' && watcherArgs[i + 1]) { watchRoot = watcherArgs[++i]; continue; }
-    if (tok.startsWith('--root=')) { watchRoot = tok.slice('--root='.length); continue; }
-    if (tok === '--config' && watcherArgs[i + 1]) { watchConfig = watcherArgs[++i]; continue; }
-    if (tok.startsWith('--config=')) { watchConfig = tok.slice('--config='.length); continue; }
-  }
-  return { watchRoot, watchConfig, watcherArgs };
-}
-
-function loadWatcherArgvMap(candidateRows, readArgv) {
-  const argvByPid = new Map();
-  if (typeof readArgv !== 'function' || !candidateRows.length) return argvByPid;
-  const merge = loaded => {
-    if (loaded instanceof Map) {
-      for (const [k, v] of loaded.entries()) {
-        if (Array.isArray(v) && v.length) argvByPid.set(Number(k), v);
-      }
-    } else if (loaded && typeof loaded === 'object' && !Array.isArray(loaded)) {
-      for (const [k, v] of Object.entries(loaded)) {
-        if (Array.isArray(v) && v.length) argvByPid.set(Number(k), v);
-      }
-    }
-  };
-  try {
-    merge(readArgv(candidateRows));
-  } catch {
-    for (const row of candidateRows) {
-      try { merge(readArgv([row])); } catch { /* ignore unreadable process */ }
-    }
-  }
-  return argvByPid;
-}
-
-// Detect ONLY long-running watchers that are actually running right now (before replacements).
-// Registered products, active control.json, dead/invalid watcher.json, passed --watcher-config,
-// and one-shot `watch-workers.mjs --once` invocations are NEVER a reason to start a watcher.
-function detectRunningWatchers({ roots, products, root, options, host, watcherPaths, readArgv }) {
-  const rows = host.processes();
-  const rootByCanon = new Map(roots.map(dir => [resolvedLocation(dir), dir]));
-  const productsCanon = resolvedLocation(products);
-  const found = new Map();
-
-  const candidateByPid = new Map();
-  const primaryRows = [];
-  for (const row of rows) {
-    if (!row || row.state?.startsWith('Z')) continue;
-    const rawCmd = String(row.command ?? '');
-    if (!rawCmd.includes('watch-workers.mjs')) {
-      if (typeof readArgv !== 'function' && !(Array.isArray(row.argv) && row.argv.length)) continue;
-      if (!/(?:^|[\s/])node(?:\.exe)?(?:\s|$)/i.test(rawCmd)) continue;
-    }
-    primaryRows.push({ row, rawCmd });
-    if (Number.isSafeInteger(row.pid) && row.pid > 0 && !candidateByPid.has(row.pid)) {
-      candidateByPid.set(row.pid, row);
-    }
-  }
-
-  const watcherFallbacks = [];
-  for (const dir of roots) {
-    let old = null;
-    try { old = optional(path.join(dir, 'watcher.json'), null); } catch { continue; }
-    if (!old || !Number.isSafeInteger(old.pid) || old.pid <= 0 || typeof old.procStart !== 'string' || !old.procStart.trim()) continue;
-    const match = rows.find(row =>
-      row && !row.state?.startsWith('Z') && row.pid === old.pid &&
-      (!row.procStart || row.procStart === old.procStart),
-    );
-    if (!match) continue;
-    watcherFallbacks.push({ dir, old, match });
-    if (!candidateByPid.has(match.pid)) candidateByPid.set(match.pid, match);
-  }
-
-  const argvByPid = loadWatcherArgvMap([...candidateByPid.values()], readArgv);
-  const argvFor = row => argvByPid.get(row.pid) ?? (Array.isArray(row.argv) && row.argv.length ? row.argv : null);
-
-  for (const { row, rawCmd } of primaryRows) {
-    const parsed = parseWatcherCommandFlags(argvFor(row), rawCmd, { requireNode: true });
-    if (!parsed || !path.isAbsolute(parsed.watchRoot ?? '')) continue;
-    const canon = resolvedLocation(path.resolve(parsed.watchRoot));
-    const matchedRoot = rootByCanon.get(canon) ?? (path.dirname(canon) === productsCanon ? path.resolve(parsed.watchRoot) : null);
-    if (!matchedRoot) continue;
-    if (!found.has(row.pid)) {
-      found.set(row.pid, {
-        root: matchedRoot,
-        pid: row.pid,
-        procStart: row.procStart ?? null,
-        argv: parsed.watcherArgs,
-        argvConfig: path.isAbsolute(parsed.watchConfig ?? '') ? path.resolve(parsed.watchConfig) : null,
-      });
-    }
-  }
-
-  for (const { dir, old, match } of watcherFallbacks) {
-    const existing = found.get(old.pid);
-    if (existing) {
-      if (!existing.procStart) existing.procStart = old.procStart;
-      continue;
-    }
-    const parsed = parseWatcherCommandFlags(argvFor(match), match.command, { requireNode: false });
-    if (!parsed) continue;
-    if (path.isAbsolute(parsed.watchRoot ?? '') && resolvedLocation(path.resolve(parsed.watchRoot)) !== resolvedLocation(dir)) continue;
-    found.set(old.pid, {
-      root: dir,
-      pid: old.pid,
-      procStart: old.procStart,
-      argv: parsed.watcherArgs,
-      argvConfig: path.isAbsolute(parsed.watchConfig ?? '') ? path.resolve(parsed.watchConfig) : null,
-    });
-  }
-
-  const running = [];
-  for (const entry of [...found.values()].sort((a, b) => a.root.localeCompare(b.root) || a.pid - b.pid)) {
-    const dir = entry.root;
-    const configured = dir === root ? options.config : options.watcherConfigs?.[dir];
-    const registered = watcherPaths.get(dir);
-    let uniqueRecorded = null;
-    try {
-      const workers = optional(path.join(dir, 'workers.json'), {});
-      const recorded = [...new Set(Object.values(workers ?? {}).map(r => settingsFile(r?.config)).filter(v => path.isAbsolute(v ?? '')))];
-      if (recorded.length === 1) uniqueRecorded = recorded[0];
-    } catch { /* ignore */ }
-    const config = (entry.argvConfig && fs.existsSync(settingsFile(entry.argvConfig)) ? entry.argvConfig : null)
-      ?? configured ?? registered ?? uniqueRecorded ?? entry.argvConfig ?? null;
-    running.push({ ...entry, config });
-  }
-  return running;
-}
-
-async function stopWatcher(options) {
-  const old = optional(path.join(options.root, 'watcher.json'), null);
-  const targets = [];
-  const livePid = options.runningWatcher?.pid;
-  if (Number.isSafeInteger(livePid) && livePid > 0) {
-    const liveStart = options.runningWatcher.procStart
-      || (old?.pid === livePid && typeof old.procStart === 'string' && old.procStart.trim() ? old.procStart : null)
-      || processStart(livePid);
-    if (typeof liveStart === 'string' && liveStart.trim()) targets.push({ pid: livePid, procStart: liveStart });
-  } else if (old) {
-    if (!Number.isSafeInteger(old.pid) || old.pid <= 0 || typeof old.procStart !== 'string' || !old.procStart.trim()) {
-      throw new Error('invalid watcher process identity');
-    }
-    targets.push({ pid: old.pid, procStart: old.procStart });
-  }
-  for (const targetProc of targets) {
-    if (processStart(targetProc.pid) === targetProc.procStart) {
-      process.kill(targetProc.pid, 'SIGTERM');
-      const until = Date.now() + 30_000;
-      while (processStart(targetProc.pid) === targetProc.procStart && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 100));
-      if (processStart(targetProc.pid) === targetProc.procStart) throw new Error('previous watcher did not stop');
-    }
-  }
-}
-
-export function verifyInstallQuiescence(root, roots, config, wave = false, options = {}) {
+export function verifyInstallQuiescence(root, roots, options = {}) {
   for (const dir of roots) {
     if (dir !== root && isBenchRoot(dir) && !inspectBenchRoot(dir, options).active) continue;
-    const workers = readJson(path.join(dir, 'workers.json'));
-    // This wave must retain its landed/stopped provenance until close. These
-    // records are history, not active attempts; an unproven/paused one still blocks.
-    const active = Object.fromEntries(Object.entries(workers).filter(([, entry]) => isLiveRegisteredWorker(entry)));
-    verifyQuiescence(readJson(path.join(dir, 'control.json')), active);
+    verifyQuiescence(readJson(path.join(dir, 'control.json')), {});
   }
-}
-
-export async function recoverInstallWave(root, sha) {
-  for (const file of [path.join(root, 'landing/pending-install.json.lock'), path.join(root, 'landing/guard', `${sha}.json.lock`)]) {
-    await withLock(file, () => {}, { reclaim: true });
-  }
-}
-
-export async function replayClosedWave(args, places, close = closeDrain) {
-  const file = path.join(args.root, 'landing/installed', `${args['install-sha']}.json`);
-  if (!fs.existsSync(file)) return false;
-  const failed = places.find(place => !place.verified);
-  if (failed) throw new Error('closed wave differs from installed places; use standalone repair: ' + failed.error);
-  const archive = readJson(file);
-  const result = await close({ ...args, evidence: archive.evidence ?? JSON.stringify(places) }, { underInstallLocks: true });
-  if (result.code !== 0) throw new Error('landing-drain close replay refused installation');
-  return true;
 }
 
 // The first release record and control snapshot never change. Later completed
@@ -1118,28 +925,9 @@ function recordedProducts({ home, env }) {
   return [...new Set(catalogs.flatMap(dir => fs.readdirSync(dir, { withFileTypes: true }).filter(row => row.isDirectory()).map(row => path.join(dir, row.name))))];
 }
 
-// Live old workers recorded in workers.json block upgrade so active legacy sessions are not orphaned.
-function findLiveLegacyWorkers(options, root, roots, benchOptions = {}) {
-  const live = [];
-  const seen = new Set();
-  for (const dir of [...new Set([...recordedProducts(options), ...roots])].sort()) {
-    const canon = resolvedLocation(dir);
-    if (seen.has(canon)) continue;
-    seen.add(canon);
-    if (dir !== root && isBenchRoot(dir) && !inspectBenchRoot(dir, benchOptions).active) continue;
-    for (const [key, entry] of Object.entries(readRegistrySafe(dir))) {
-      if (isLiveRegisteredWorker(entry)) live.push({ issue: entry?.issue || key, dir });
-    }
-  }
-  return live;
-}
-
-// Who writes to the Mono folder right now: a worker of any product in any recorded catalog or a full check on this Mac. A worker started in a
-// sandbox before the move would lose its write permission.
+// Who writes to the Mono folder right now: a full check on this Mac.
 function monoFolderUser(options, roots) {
   for (const dir of new Set([...recordedProducts(options), ...roots])) {
-    const worker = Object.entries(readRegistrySafe(dir)).find(([, entry]) => isLiveRegisteredWorker(entry));
-    if (worker) return `работает исполнитель ${worker[0]}`;
     for (const marker of hostRunsInProgress(dir)) {
       const run = readJson(marker);
       // The group is recorded moments after the marker; a marker left without one belongs to a check that never started.
@@ -1541,7 +1329,7 @@ function resolveAgentAvailability({ root, home, installedAgents, activeCodex, re
 
 async function installMultiPlace(input, overrides = {}) {
   const options = { home: os.homedir(), env: process.env, wave: false, profiles: [], removePlaces: [], watcherConfigs: {}, ...input };
-  const host = { processes: processTable, cwdOf, stopWatcher, verifyDrain, closeDrain, checkLogin: defaultCheckLogin, ...overrides };
+  const host = { processes: processTable, cwdOf, checkLogin: defaultCheckLogin, ...overrides };
   const processes = host.processes;
   const uid = process.getuid();
   host.processes = () => readVerifiedProcesses(processes, { uid });
@@ -2292,7 +2080,6 @@ async function installMultiPlace(input, overrides = {}) {
       }
       saved = readJson(control);
       if (baseline && baseline.sha !== expected.sha) throw new Error('installation tag changed since the immutable record');
-      if (options.wave) await recoverInstallWave(root, expected.sha);
       for (const dir of roots) {
         const workers = readJson(path.join(dir, 'workers.json'));
         if (!workers || typeof workers !== 'object' || Array.isArray(workers)) throw new Error(`invalid product registry: ${dir}`);
@@ -2541,25 +2328,10 @@ async function installMultiPlace(input, overrides = {}) {
           atomicJson(unfinishedFile, unfinished);
         }
       }
-      const drainArgs = { root, config: options.config, 'install-sha': expected.sha, worktree: options.repo };
-      // close writes its archive before removing pending records. Finish that
-      // committed cleanup before quiescence counts the same landing twice.
-      // An archived wave covers its original places. Additional profiles are
-      // reconciled below without asking an already closed wave to verify again.
-      const wavePlaces = baseline ? result.places.filter(place => readJson(baselineFile).places.some(prior => prior.place === place.place)) : result.places;
-      const closedWave = !resumingRollback && options.wave && await replayClosedWave(drainArgs, wavePlaces, host.closeDrain);
-      const quiescence = () => verifyInstallQuiescence(root, roots, options.config, options.wave, benchOptions);
+      const quiescence = () => verifyInstallQuiescence(root, roots, benchOptions);
       if (options.breaking) quiescence();
-      if (options.mode !== 'rollback') {
-        const liveWorkers = findLiveLegacyWorkers(options, root, roots, benchOptions);
-        if (liveWorkers.length) {
-          const names = liveWorkers.map(({ issue, dir }) => `${issue} (${path.basename(dir)})`).join(', ');
-          throw new Error(`нельзя установить Mono: работает старый исполнитель ${names}`);
-        }
-      }
       recordProductCatalog(products, { home: options.home, env: options.env });
       linkShortName(options.home);
-      // MONO-1484: Snapshot running legacy watchers across all known product roots so install stops them without restarting.
       for (const dir of roots) {
         const configured = dir === root ? options.config : options.watcherConfigs[dir];
         const recorded = [...new Set(Object.values(readJson(path.join(dir, 'workers.json'))).map(row => settingsFile(currentName(row.config))).filter(value => path.isAbsolute(value ?? '')))];
@@ -2571,11 +2343,6 @@ async function installMultiPlace(input, overrides = {}) {
           if (watcherOwners.has(dir)) checkWatcher(watcherOwners.get(dir), config);
         }
       }
-      const runningWatchers = detectRunningWatchers({
-        roots: [...new Set([...roots, ...recordedProducts(options)])], products, root, options, host, watcherPaths, readArgv: benchOptions.readArgv,
-      });
-      const watcherProcessKey = w => `${w.pid}\0${w.procStart ?? ''}`;
-      const stoppedWatcherIdentities = new Set();
       const prevReleasePointer = (() => {
         try { return readCurrentRelease(releasesRoot, { verify: false }); }
         catch { return null; }
@@ -3012,9 +2779,6 @@ async function installMultiPlace(input, overrides = {}) {
       }
 
       try {
-        if (progress.phase !== 'rollback' && options.wave && !closedWave) {
-          if ((await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
-        }
         let wbHasFileRoles = false;
         let soleCodexInstalled = false;
         if (progress.phase !== 'rollback') {
@@ -3120,21 +2884,6 @@ async function installMultiPlace(input, overrides = {}) {
               if (wb) try { setPublicationCodexDeferred(wb.root, false, { home: options.home }); } catch { /* ignore */ }
               soleCodexInstalled = true;
             }
-            // MONO-1484: Stop any running legacy watchers without starting a new one.
-            if (runningWatchers.length) {
-              const stoppedWatchers = [];
-              for (const w of runningWatchers) {
-                const watcherArgs = Array.isArray(w.argv) && w.argv.length
-                  ? [...w.argv]
-                  : ['--root', w.root, ...(w.config ? ['--config', w.config] : [])];
-                await host.stopWatcher({
-                  ...options, root: w.root, config: w.config, argv: watcherArgs, runningWatcher: w,
-                });
-                stoppedWatcherIdentities.add(watcherProcessKey(w));
-                stoppedWatchers.push({ root: w.root, config: w.config, argv: watcherArgs, stopped: true, restarted: false });
-              }
-              result.watchers = stoppedWatchers;
-            }
             if (typeof options.onAfterSwitch === 'function') {
               await options.onAfterSwitch({ expected, progress, result });
             }
@@ -3175,11 +2924,6 @@ async function installMultiPlace(input, overrides = {}) {
             // THEN write phase='rollback' to <tag>.progress.json.
             recordOpRollbackIntent(error.message);
             progress.phase = 'rollback'; progress.reason = error.message; persist();
-          }
-          // Close the outgoing landing wave outside the rollback catch (an interrupted close stops
-          // without rolling back), and then run T6 final verification & atomic decision before rollback branch.
-          if (progress.phase !== 'rollback' && options.wave && !closedWave) {
-            if ((await host.closeDrain({ ...drainArgs, evidence: JSON.stringify(result.places) }, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain close refused installation');
           }
           if (progress.phase !== 'rollback' && activeOp) {
             try {
@@ -3471,35 +3215,8 @@ async function installMultiPlace(input, overrides = {}) {
               [expected, ...before.map(target)].every(({ tree }) => tree.has('scripts/mono-home.mjs'));
           };
           const moveWatchersPath = () => path.join(currentName(root), 'landing/install/move-watchers.json');
-          // Stop any remaining legacy watcher before renaming ~/.mono-agent-workflow -> ~/.mono, and never restart it.
-          let asked = false, stopped = false, moveFailure = 'сторож Mono не остановился';
-          const blocked = () => (knowsNewHome() ? monoFolderUser(options, roots) : 'прежняя версия Mono ещё не знает новую папку') ??
-            (stopped ? null : (asked = true, moveFailure));
-          let settled = settleHome(options.home, blocked);
-          if (asked) {
-            let stopping = false;
-            try {
-              const inside = resolvedLocation(monoHome(options.home)) + path.sep;
-              const remaining = detectRunningWatchers({ roots: recordedProducts(options), products, root, options, host, watcherPaths, readArgv: benchOptions.readArgv })
-                .filter(w => resolvedLocation(w.root).startsWith(inside) && !stoppedWatcherIdentities.has(watcherProcessKey(w)));
-              stopping = true;
-              const extraStopped = [];
-              for (const w of remaining) {
-                await host.stopWatcher({ root: w.root, config: w.config, argv: w.argv, runningWatcher: w });
-                stoppedWatcherIdentities.add(watcherProcessKey(w));
-                extraStopped.push({ root: w.root, config: w.config, argv: w.argv, stopped: true, restarted: false });
-              }
-              if (extraStopped.length) result.watchers = [...(result.watchers ?? []), ...extraStopped];
-              stopped = true;
-            } catch (error) {
-              moveFailure = stopping
-                ? 'сторож Mono не остановился'
-                : error?.waiting
-                  ? 'не удалось прочитать список процессов'
-                  : `не удалось проверить сторожей: ${error?.message || String(error)}`;
-            }
-            settled = settleHome(options.home, blocked);
-          }
+          const blocked = () => (knowsNewHome() ? monoFolderUser(options, roots) : 'прежняя версия Mono ещё не знает новую папку');
+          const settled = settleHome(options.home, blocked);
           fs.rmSync(moveWatchersPath(), { force: true });
           if (settled) result.monoHome = settled;
         }
@@ -3939,7 +3656,7 @@ export async function installAntigravity(input, overrides = {}) {
           });
         }
         recordProductCatalog(products, { home: options.home, env: options.env });
-      linkShortName(options.home);
+        linkShortName(options.home);
         persistState({
           status: 'completed',
           place: placeDir,
@@ -4565,7 +4282,7 @@ async function runPackInstallCli() {
   let resolvedRoot = null;
   let shouldCleanOneShot = false;
   try {
-    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--mode rollback] [--codex-outside-workbench] [--codex-incompatible-with-prior] [--skip-fresh] [--no-skip-fresh] [--side-by-side] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
+    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--mode rollback] [--codex-outside-workbench] [--codex-incompatible-with-prior] [--skip-fresh] [--no-skip-fresh] [--side-by-side] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--antigravity] [--antigravity-only]');
     else {
       options = parsePackCliArgs(args);
       resolvedRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());

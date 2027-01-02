@@ -14,7 +14,6 @@ import crypto from 'node:crypto';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults, readSettings, writeChoice, isOldShape, settingsLockFile } from './settings.mjs';
 import * as settingsCheckModule from './settings-check.mjs';
 import { settingsCheck, settingsApply, settingsChoose, readersState, rewritePlan, packVersion } from './settings-check.mjs';
-import { probeLoginStatus } from './login-preflight.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { latestDesignApproval } from './design-artifacts.mjs';
 import { chainStub } from './fixtures/workbench.mjs';
@@ -72,11 +71,10 @@ function fixture(t, config = oldShape(), { greptileUnanswered = false } = {}) {
   const { fullSet, ...older } = defaults;
   fs.writeFileSync(path.join(oldPack, 'scripts/settings-defaults.json'), JSON.stringify(older));
   const env = { MONO_WORKFLOW_STATE_ROOT: state, CODEX_HOME: path.join(tmp, 'no-codex') };
-  const world = { installs: [{ installPath: OWN, version: packVersion(), lastUpdated: '2026-12-01T00:00:00.000Z' }], processes: [], cwd: {}, attempts: {} };
+  const world = { installs: [{ installPath: OWN, version: packVersion(), lastUpdated: '2026-12-01T00:00:00.000Z' }], processes: [], cwd: {} };
   const host = {
     installed: () => world.installs, profiles: () => [], copies: () => [], processes: () => world.processes,
     cwdOf: pid => { if (!world.cwd[pid]) throw new Error('gone'); return world.cwd[pid]; },
-    attemptState: (root, entry) => ({ state: world.attempts[entry.issue] ?? 'active' }),
     // MONO-572: the delivery probe of this computer; fixtures decide it, the real CLIs are never asked.
     delivery: (transport, options) => { world.deliveryAsked = { transport, cwd: options.cwd }; return world.delivery ?? { ok: true }; },
     modelProbes: { catalog: () => ({ bundled: knownCodex, liveAvailable: false }), login: async () => true },
@@ -216,16 +214,6 @@ test('U10: an install updated in place while an older session is still open wait
   f.world.cwd[999003] = f.tmp;
   const state = readersState({ repo: f.repo, config: f.read(), home: f.home, env: f.env, host: f.host, root: f.options.root });
   assert.deepEqual(state.waits, ['сессия claude (pid 999004): папка не читается; дождаться её закрытия']);
-});
-
-test('U10: an unfinished attempt on an older pack waits; once it landed the rewrite is offered', async t => {
-  const f = fixture(t);
-  fs.mkdirSync(f.options.root, { recursive: true });
-  fs.writeFileSync(path.join(f.options.root, 'workers.json'), JSON.stringify({ 'FIX-1': { issue: 'FIX-1', attempt: 2, packRoot: f.oldPack, packVersion: '0.58.0' } }));
-  const waiting = await settingsCheck(f.options);
-  assert.match(waiting.text, /незавершённая попытка FIX-1 a2 на паке 0\.58\.0: дождаться её вливания или остановки/);
-  f.world.attempts['FIX-1'] = 'landed';
-  assert.equal(rewriteOffer(await settingsCheck(f.options)).waiting, false);
 });
 
 test('S8: a rewrite killed between the two files is finished without losing a choice', async t => {
@@ -544,7 +532,7 @@ const none = { mode: 'none' };
 const own = { mode: 'own', audience: 'external', securityReview: 'declined' };
 const demand = { mode: 'on-demand', audience: 'internal', securityReview: 'on' };
 
-test('Greptile offer checks the running pack and every reader, including unfinished attempts, before show and apply', async t => {
+test('Greptile offer checks the running pack and every reader before show and apply', async t => {
   const f = greptileProduct(t), bytes = f.bytes();
   assert.equal(greptileOffer(await settingsCheck({ ...f.options, packRoot: OWN }))?.onDemandAvailable, true, 'the shipped pack offers on-demand');
   const partialRoot = path.join(f.tmp, 'partial-greptile-pack');
@@ -555,13 +543,6 @@ test('Greptile offer checks the running pack and every reader, including unfinis
   assert.equal(greptileOffer(await settingsCheck(f.options)), undefined);
   await assert.rejects(settingsApply({ ...f.options, greptile: none }), { code: 'WAIT' });
   f.world.installs[0].installPath = f.packRoot;
-  fs.mkdirSync(f.options.root, { recursive: true });
-  fs.writeFileSync(path.join(f.options.root, 'workers.json'), JSON.stringify({
-    'FIX-1': { issue: 'FIX-1', attempt: 1, packRoot: partialRoot, packVersion: 'partial' },
-  }));
-  assert.equal(greptileOffer(await settingsCheck(f.options)), undefined);
-  await assert.rejects(settingsApply({ ...f.options, greptile: none }), { code: 'WAIT' });
-  f.world.attempts['FIX-1'] = 'landed';
   f.setModes(['none', 'own']);
   const partial = await settingsCheck(f.options);
   assert.equal(greptileOffer(partial), undefined);
@@ -1002,7 +983,6 @@ process.stdout.write(JSON.stringify({ installed: filtered }) + '\\n');
     profiles: () => [],
     processes: () => [],
     cwdOf: () => { throw new Error('gone'); },
-    attemptState: () => ({ state: 'landed' }),
     delivery: () => ({ ok: true }),
     github: () => { throw Object.assign(new Error('offline'), { status: 1, stderr: 'gh: Forbidden (HTTP 403)' }); },
   };

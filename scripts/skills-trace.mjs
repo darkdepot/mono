@@ -3,10 +3,9 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { MissingEvidence } from './skills-boundary.mjs';
 import { auditRows, completedTrace } from './skills-audit.mjs';
-import { traceRows, visibleText, textExchanges, checkEndings } from './skills-probe.mjs';
+import { traceRows, textExchanges, checkEndings } from './skills-probe.mjs';
 import { validateReplies, isOwnerWindow } from './skills-owner.mjs';
 
-export const visible = visibleText;
 export { completedTrace, codexTerminals } from './skills-audit.mjs';
 export { textExchanges, checkEndings } from './skills-probe.mjs';
 export const worstStatus=(...statuses)=>statuses.includes('failed')?'failed':statuses.some(status=>status!=='passed')?'unverified':'passed';

@@ -20,7 +20,6 @@ import {
   sanitizeUrlCredentials,
   withLock,
 } from './runtime.mjs';
-import { probeLoginStatus } from './login-preflight.mjs';
 import { installPack, startDetachedInstall } from './pack-install.mjs';
 import { extractReleaseTree } from './pack-tree.mjs';
 import {
@@ -172,7 +171,7 @@ console.log(JSON.stringify({plugin:{installPath:folder}}));
   return { tmp, home, claude, depot, codex, root, product, repo, config, releases, binDir, env, runInstall };
 }
 
-test('T5.1: Proven-death lock creation/reclaim (every table row + Probe 24) and login-probe process-group kill', async t => {
+test('T5.1: Proven-death lock creation/reclaim (every table row + Probe 24)', async t => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-t5-locks-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -286,26 +285,6 @@ test('T5.1: Proven-death lock creation/reclaim (every table row + Probe 24) and 
   assert.deepEqual(readJson(handedLock), handed);
   await withLock(handedLock, holder => assert.equal(readJson(handedLock).lockId, holder.lockId), { reclaim: true, operationId: 'op-A' });
   assert.equal(fs.existsSync(handedLock), false);
-
-  // 8. probeLoginStatus kills entire process group (child + grandchild) on timeout!
-  const probeBin = path.join(dir, 'hang-probe.sh');
-  const grandchildPidFile = path.join(dir, 'grandchild.pid');
-  fs.writeFileSync(probeBin, `#!/bin/sh
-sleep 30 &
-echo $! > "${grandchildPidFile}"
-wait
-`, { mode: 0o755 });
-  const status = await probeLoginStatus('claude', { ...process.env, MONO_LOGIN_PROBE_BIN: probeBin }, { timeoutMs: 300 });
-  assert.equal(status, null);
-  await new Promise(resolve => setTimeout(resolve, 150));
-  if (fs.existsSync(grandchildPidFile)) {
-    const gcPid = Number(fs.readFileSync(grandchildPidFile, 'utf8').trim());
-    if (Number.isSafeInteger(gcPid) && gcPid > 0) {
-      let alive = true;
-      try { process.kill(gcPid, 0); } catch { alive = false; }
-      assert.equal(alive, false, 'grandchild inside login probe process group must be killed on timeout');
-    }
-  }
 });
 
 test('Launchd plist/env hygiene, bootout leftovers, and redacted rolling operation logs', t => {

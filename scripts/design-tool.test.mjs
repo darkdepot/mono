@@ -9,8 +9,8 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { CONFIG_FILE, CHOICES_FILE, readSettings } from './settings.mjs';
-import { resolveModelRoutes, attemptModelConfig } from './runtime.mjs';
+import { CONFIG_FILE, CHOICES_FILE, readBaseConfig, readSettings } from './settings.mjs';
+import { digest } from './runtime.mjs';
 
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaults = JSON.parse(fs.readFileSync(path.join(OWN, 'scripts/settings-defaults.json'), 'utf8'));
@@ -126,14 +126,12 @@ test('AE4: an attempt launched before the choice keeps its pins; the main file a
   const repo = product(t, oldShape);
   git(repo, 'init', '-q', '-b', 'main'); git(repo, 'add', '-A'); git(repo, 'commit', '-q', '-m', 'settings');
   const before = git(repo, 'rev-parse', 'HEAD');
-  // Pins of an attempt the older pack launched (main file only) and of one this pack launched (with the choices file).
-  const legacy = resolveModelRoutes(repo, before, 'worker-default', { packRoot: OWN, choices: false });
-  const current = resolveModelRoutes(repo, before, 'worker-default', { packRoot: OWN });
+  const beforeDigest = digest(readBaseConfig(repo, before));
   assert.equal(choose(repo, 'paper').status, 0);
   git(repo, 'add', '-A'); git(repo, 'commit', '-q', '-m', 'design tool');
   const after = git(repo, 'rev-parse', 'HEAD');
   assert.equal(git(repo, 'diff', '--name-only', before, after), CHOICES_FILE, 'only the choices file is new');
-  assert.equal(attemptModelConfig(repo, after).configDigest, legacy.configDigest);
+  assert.equal(digest(readBaseConfig(repo, after)), beforeDigest);
   assert.equal(readSettings({ worktree: repo, base: after }).effective.design.tool, 'paper');
   assert.equal(readSettings({ worktree: repo, base: before }).effective.design.tool, null, 'the base before the choice has none');
 });

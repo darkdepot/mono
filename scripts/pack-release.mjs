@@ -6,7 +6,6 @@ import { atomicJson, canonical, isMain, readJson, requireWorkingGit, withLock, w
 import { dispatchVerification, readBaseConfig } from "./settings.mjs";
 import { MAC_TESTS, missingMacTest, runHostVerification } from "./host-verification.mjs";
 import { evaluateNamedCheckRuns, readCommitCheckRuns } from "./orchestrator/landing-guard.mjs";
-import { extractIssueKey } from "./speed-report.mjs";
 import { compareSemver } from "./pack-catalog.mjs";
 
 export { compareSemver };
@@ -806,44 +805,6 @@ function checkReleaseVersionAtCommit(repo, sha, tag, env) {
       throw new Error(`${manifest}: неверная версия входного плагина (${parsed?.version})`);
     }
   }
-}
-
-export function collectReleaseIssues(repo, commit, tag, env = process.env) {
-  const version = String(tag ?? "").trim().replace(/^v/i, "");
-  const found = [];
-  const add = raw => {
-    const key = extractIssueKey(raw);
-    if (key && !found.includes(key)) found.push(key);
-  };
-  try {
-    const changelog = git(repo, ["show", `${commit}:CHANGELOG.md`], env);
-    if (version) {
-      const lines = changelog.split(/\r?\n/);
-      const heading = `## [${version}]`;
-      const start = lines.findIndex(line => line.replace(/ - \d{4}-\d{2}-\d{2}$/, "") === heading);
-      if (start >= 0) {
-        const end = lines.findIndex((line, index) => index > start && line.startsWith("## "));
-        const section = lines.slice(start + 1, end < 0 ? lines.length : end).join("\n");
-        for (const m of section.matchAll(/^<!-- fragment: ([A-Z][A-Z0-9]*-\d+) sha256:[a-f0-9]{64} -->\r?$/gm)) add(m[1]);
-        for (const m of section.matchAll(/\(([A-Z][A-Z0-9]{0,9}-[1-9][0-9]*)\)/g)) add(m[1]);
-      }
-    }
-  } catch { /* CHANGELOG.md optional for arbitrary products */ }
-  if (found.length === 0) {
-    try {
-      const tags = git(repo, ["tag", "-l", "v*"], env).split(/\r?\n/).filter(Boolean);
-      let prevTag = null;
-      for (const cand of tags) {
-        const cmp = compareSemver(cand, tag);
-        if (cmp === null || cmp >= 0) continue;
-        if (!prevTag || compareSemver(cand, prevTag) > 0) prevTag = cand;
-      }
-      const range = prevTag ? [`${prevTag}..${commit}`] : ["-n", "50", commit];
-      const subjects = git(repo, ["log", "--format=%s", ...range], env);
-      for (const line of subjects.split(/\r?\n/)) add(line);
-    } catch { /* git history fallback best-effort */ }
-  }
-  return found;
 }
 
 export function publishPackRelease({ root, repo, tag, commit = "HEAD", githubRepo, context = RELEASE_VERIFICATION_CONTEXT, push = true, gh = defaultGh, env = process.env }) {
