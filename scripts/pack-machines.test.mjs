@@ -286,16 +286,15 @@ test('MONO-1518: remote host skips unbacked /usr/bin/git shim on macOS and repor
   const altPath = isDarwin ? `/usr/bin:${extraGitBin}:/bin` : `${extraGitBin}:/bin`;
   const noGitPath = isDarwin ? '/usr/bin:/bin' : emptyBin;
 
-  // Replace fake ssh so the remote host runs with DEVELOPER_DIR=/nonexistent.
+  // Replace fake ssh so the remote host runs with DEVELOPER_DIR=/nonexistent without host /etc/profile noise.
   const sshBin = path.join(tmp, 'bin', 'ssh');
   fs.writeFileSync(sshBin, `#!/bin/sh
-for last; do :; done
 export HOME=${JSON.stringify(f.remoteHome)} SHELL=/bin/sh DEVELOPER_DIR=/nonexistent
 case "$*" in
   *has-alt-git*) export PATH=${JSON.stringify(altPath)} ;;
   *) export PATH=${JSON.stringify(noGitPath)} ;;
 esac
-exec /bin/sh -c "$last"
+exec /bin/sh -s
 `, { mode: 0o755 });
 
   // 1. Remote host has working git (after unbacked /usr/bin/git on macOS) -> skips shim and succeeds.
