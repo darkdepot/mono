@@ -893,3 +893,95 @@ test('MONO-1345: verificationEnvironment isolates personal model profiles from e
   assert.equal(liveFromHome.active.name, 'personal');
   assert.equal(liveFromHome.active.roles.qa.model, 'gpt-fixture');
 });
+
+test('MONO-1519: host-entry install and verify keep Antigravity opt-in (--agy, --host agy, existing entry) and --no-agy always wins', t => {
+  const makeCleanHome = prefix => {
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const home = path.join(tmp, 'home');
+    const claudeDir = path.join(home, '.claude');
+    const relDir = path.join(home, '.mono/releases', '1'.repeat(40));
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(path.join(relDir, 'skills/delivery'), { recursive: true });
+    fs.writeFileSync(path.join(relDir, 'VERSION'), '1.0.0\n');
+    fs.writeFileSync(path.join(relDir, 'skills/delivery/SKILL.md'), '# delivery\n');
+    atomicJson(path.join(claudeDir, 'settings.json'), {});
+    atomicJson(currentPointerPath(home), {
+      schema: 1, operationSequence: 1, version: '1.0.0', tag: 'v1.0.0',
+      commit: '1'.repeat(40), packRoot: relDir, updatedAt: new Date().toISOString(),
+    });
+    return { tmp, home, claudeDir };
+  };
+  const runCli = (home, args) => {
+    const out = spawnSync(process.execPath, [HOST_ENTRY_CLI, ...args], {
+      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: '' },
+      encoding: 'utf8',
+    });
+    return { status: out.status, json: JSON.parse(out.stdout), stderr: out.stderr };
+  };
+
+  // 1. Clean HOME without Antigravity: install creates no ~/.gemini, verify passes without error.
+  const clean = makeCleanHome('mono-1519-clean-');
+  const cleanInstall = runCli(clean.home, ['install', '--home', clean.home]);
+  assert.equal(cleanInstall.status, 0);
+  assert.equal(cleanInstall.json.ok, true);
+  assert.equal(cleanInstall.json.claude.length, 1);
+  assert.equal('agy' in cleanInstall.json, false);
+  assert.equal(fs.existsSync(path.join(clean.home, '.gemini')), false, 'clean install must not create ~/.gemini');
+
+  const cleanVerify = runCli(clean.home, ['verify', '--home', clean.home]);
+  assert.equal(cleanVerify.status, 0);
+  assert.equal(cleanVerify.json.ok, true);
+  assert.equal('agy' in cleanVerify.json, false);
+
+  // verify --agy and verify --host agy fail when Antigravity entrypoint is absent.
+  assert.equal(runCli(clean.home, ['verify', '--home', clean.home, '--agy']).status, 1);
+  assert.equal(runCli(clean.home, ['verify', '--home', clean.home, '--host', 'agy']).status, 1);
+
+  // --no-agy wins over --agy and --host agy on both install and verify.
+  const noAgyOverFlag = runCli(clean.home, ['install', '--home', clean.home, '--agy', '--no-agy']);
+  assert.equal(noAgyOverFlag.status, 0);
+  assert.equal('agy' in noAgyOverFlag.json, false);
+  assert.equal(fs.existsSync(path.join(clean.home, '.gemini')), false);
+
+  const noAgyOverHost = runCli(clean.home, ['install', '--home', clean.home, '--host', 'agy', '--no-agy']);
+  assert.equal(noAgyOverHost.status, 0);
+  assert.equal(fs.existsSync(path.join(clean.home, '.gemini')), false);
+
+  assert.equal(runCli(clean.home, ['verify', '--home', clean.home, '--agy', '--no-agy']).status, 0);
+  assert.equal(runCli(clean.home, ['verify', '--home', clean.home, '--host', 'agy', '--no-agy']).status, 0);
+
+  // 2. Explicit --agy installs Antigravity entrypoint, and once installed both install and verify without flags include it.
+  const withAgy = makeCleanHome('mono-1519-agy-');
+  const agyInstall = runCli(withAgy.home, ['install', '--home', withAgy.home, '--agy']);
+  assert.equal(agyInstall.status, 0);
+  assert.equal(agyInstall.json.ok, true);
+  assert.equal(agyInstall.json.agy?.outcome, 'installed');
+  assert.equal(fs.existsSync(agyEntryResolverPath(withAgy.home)), true);
+
+  // Default verify (no flags) now sees and verifies the installed Antigravity entrypoint.
+  const verifyAuto = runCli(withAgy.home, ['verify', '--home', withAgy.home]);
+  assert.equal(verifyAuto.status, 0);
+  assert.equal(verifyAuto.json.ok, true);
+  assert.equal(verifyAuto.json.agy?.entryInstalled, true);
+
+  // Deleting resolve.mjs breaks default verify (no flags), --no-agy still passes, and default install (no flags) repairs it.
+  fs.rmSync(agyEntryResolverPath(withAgy.home));
+  const brokenVerify = runCli(withAgy.home, ['verify', '--home', withAgy.home]);
+  assert.equal(brokenVerify.status, 1);
+  assert.equal(brokenVerify.json.agy?.entryInstalled, false);
+  assert.equal(runCli(withAgy.home, ['verify', '--home', withAgy.home, '--no-agy']).status, 0);
+
+  const repairedInstall = runCli(withAgy.home, ['install', '--home', withAgy.home]);
+  assert.equal(repairedInstall.status, 0);
+  assert.equal(repairedInstall.json.agy?.outcome, 'updated');
+  assert.equal(runCli(withAgy.home, ['verify', '--home', withAgy.home]).status, 0);
+
+  // 3. Explicit --host agy installs only Antigravity entrypoint.
+  const hostAgy = makeCleanHome('mono-1519-host-agy-');
+  const hostAgyInstall = runCli(hostAgy.home, ['install', '--home', hostAgy.home, '--host', 'agy']);
+  assert.equal(hostAgyInstall.status, 0);
+  assert.equal(hostAgyInstall.json.host, 'agy');
+  assert.equal(hostAgyInstall.json.outcome, 'installed');
+  assert.equal(fs.existsSync(agyEntryResolverPath(hostAgy.home)), true);
+});

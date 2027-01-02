@@ -502,8 +502,9 @@ test('settings check reports a delivery worker that cannot deliver here', async 
 });
 
 const liveRules = JSON.parse(fs.readFileSync(new URL('./fixtures/greptile-branch-rules-mono.json', import.meta.url)));
-function greptileProduct(t) {
+function greptileProduct(t, { withGreptileDir = true } = {}) {
   const f = fixture(t, { schemaVersion: 1, projectName: 'Fixture Product', linearTeam: 'FP', languages: { linear: 'Russian', repo: 'English' } }, { greptileUnanswered: true });
+  if (withGreptileDir) fs.mkdirSync(path.join(f.repo, '.greptile'), { recursive: true });
   const packRoot = path.join(f.tmp, 'full-greptile-pack');
   fs.mkdirSync(path.join(packRoot, 'scripts'), { recursive: true });
   fs.writeFileSync(path.join(packRoot, 'VERSION'), '0.99.0\n');
@@ -569,7 +570,8 @@ test('Greptile offer checks the running pack and every reader, including unfinis
 });
 
 test('Greptile none persists in the main file despite an existing choices file and a new release', async t => {
-  const f = greptileProduct(t);
+  const f = greptileProduct(t, { withGreptileDir: false });
+  fs.writeFileSync(path.join(f.repo, 'greptile.json'), '{}\n');
   const choices = path.join(f.repo, CHOICES_FILE), choicesBytes = '{ "design": { "tool": "none" } }\n';
   fs.writeFileSync(choices, choicesBytes);
   const shown = await settingsCheck(f.options);
@@ -584,7 +586,8 @@ test('Greptile none persists in the main file despite an existing choices file a
 });
 
 test('Greptile own records the audience and security choice when branch rules are unavailable', async t => {
-  const f = greptileProduct(t);
+  const f = greptileProduct(t, { withGreptileDir: false });
+  fs.writeFileSync(path.join(f.repo, 'greptile.json'), '{}\n');
   f.branch.unreadable = true;
   const shown = await settingsCheck(f.options);
   assert.match(shown.text, /открыт внешним пользователям.*настоятельно/i);
@@ -600,7 +603,7 @@ test('Greptile own records the audience and security choice when branch rules ar
 test('Greptile on-demand applies with the live branch-rule shape and changes only autoReview in Greptile settings', async t => {
   const f = greptileProduct(t), file = path.join(f.repo, '.greptile', 'config.json');
   const greptileBefore = { autoReview: { opened: true }, rules: [{ path: 'scripts/', message: 'Keep' }], enabled: true };
-  fs.mkdirSync(path.dirname(file));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(greptileBefore));
   const shown = await settingsCheck(f.options);
   assert.equal(greptileOffer(shown)?.onDemandAvailable, true);
@@ -614,7 +617,7 @@ test('Greptile on-demand applies with the live branch-rule shape and changes onl
 });
 
 test('Greptile on-demand rejects required checks and unreadable rules on apply', async t => {
-  const f = greptileProduct(t), bytes = f.bytes(), file = path.join(f.repo, '.greptile', 'config.json');
+  const f = greptileProduct(t, { withGreptileDir: false }), bytes = f.bytes(), file = path.join(f.repo, '.greptile', 'config.json');
   const apply = () => settingsApply({ ...f.options, greptile: demand });
   const assertUntouched = () => { assert.equal(f.bytes(), bytes); assert.equal(fs.existsSync(file), false); };
   const classic = { url: 'https://api.github.com/repos/darkdepot/mono/branches/main/protection',
@@ -633,6 +636,50 @@ test('Greptile on-demand rejects required checks and unreadable rules on apply',
   f.branch.unreadable = true;
   await assert.rejects(apply(), { code: 'SHOW_AGAIN' });
   assertUntouched();
+});
+
+test('MONO-1519: Greptile offer appears only with .greptile/, greptile.json, or required branch rule, while apply --greptile always works', async t => {
+  // 1. Clean repo without .greptile/, greptile.json, or required Greptile check gets no Greptile offer.
+  const clean = greptileProduct(t, { withGreptileDir: false });
+  const cleanRes = await settingsCheck(clean.options);
+  assert.equal(greptileOffer(cleanRes), undefined);
+  assert.equal(cleanRes.text, '');
+
+  // Unreadable branch rules on a clean repo also do not trigger a Greptile offer.
+  clean.branch.unreadable = true;
+  const offlineRes = await settingsCheck(clean.options);
+  assert.equal(greptileOffer(offlineRes), undefined);
+  assert.equal(offlineRes.text, '');
+
+  // Explicit apply --greptile none|own|on-demand still survives on a clean repo without .greptile/ or greptile.json.
+  clean.branch.unreadable = false;
+  await settingsApply({ ...clean.options, greptile: none });
+  assert.deepEqual(clean.read().orchestration.ship.greptile, none);
+
+  const cleanOwn = greptileProduct(t, { withGreptileDir: false });
+  await settingsApply({ ...cleanOwn.options, greptile: own });
+  assert.deepEqual(cleanOwn.read().orchestration.ship.greptile, own);
+
+  const cleanDemand = greptileProduct(t, { withGreptileDir: false });
+  await settingsApply({ ...cleanDemand.options, greptile: demand });
+  assert.deepEqual(cleanDemand.read().orchestration.ship.greptile, demand);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(cleanDemand.repo, '.greptile/config.json'), 'utf8')), { autoReview: [] });
+
+  // 2. Repo with .greptile/ triggers Greptile offer.
+  const withDir = greptileProduct(t, { withGreptileDir: true });
+  assert.equal(greptileOffer(await settingsCheck(withDir.options))?.onDemandAvailable, true);
+
+  // 3. Repo with greptile.json triggers Greptile offer.
+  const withFile = greptileProduct(t, { withGreptileDir: false });
+  fs.writeFileSync(path.join(withFile.repo, 'greptile.json'), '{}\n');
+  assert.equal(greptileOffer(await settingsCheck(withFile.options))?.onDemandAvailable, true);
+
+  // 4. Repo without local files but with required Greptile check in branch rules triggers Greptile offer.
+  const withRule = greptileProduct(t, { withGreptileDir: false });
+  withRule.branch.rules.at(-1).parameters.required_status_checks.push({ context: 'Greptile Review', integration_id: 41 });
+  const ruleOffer = greptileOffer(await settingsCheck(withRule.options));
+  assert.ok(ruleOffer);
+  assert.equal(ruleOffer.onDemandAvailable, false);
 });
 
 const gptQa = { engine: 'codex', model: model('qa', 'gpt'), effort: 'high' };
@@ -918,6 +965,7 @@ test('MONO-1217: the project label scheme and its refusal move from the choices 
 
 test('MONO-1127: settingsCheck makes one Codex plugin list call across rewrite and Greptile and warns without failing on slow Codex', async t => {
   const f = fixture(t, oldShape(), { greptileUnanswered: true });
+  fs.mkdirSync(path.join(f.repo, '.greptile'), { recursive: true });
   const codexHome = path.join(f.tmp, 'codex-home'), bin = path.join(f.tmp, 'bin'), log = path.join(f.tmp, 'codex.log');
   fs.mkdirSync(codexHome, { recursive: true });
   fs.mkdirSync(bin, { recursive: true });

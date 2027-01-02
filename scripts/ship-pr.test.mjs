@@ -363,8 +363,16 @@ else if (args.includes('repos/test/product/compare/' + baseRefOid + '...' + head
 else if (args.some(arg => arg.includes('/contents/.agents/mono'))) {
   const has = (process.env.MONO_TEST_CONFIG ?? 'mono-workflow').split(','), name = /mono[a-z-]*/.exec(args.find(arg => arg.includes('/contents/')).split('/.agents/')[1])[0];
   if (!has.includes(name) || !args.some(arg => arg.endsWith('?ref=' + base))) { console.error('gh: Not Found (HTTP 404)'); process.exit(1); }
-  const config = name !== has[0] ? { orchestration: { ship: { greptile: { mode: 'own', audience: 'internal', securityReview: 'declined' } } } } : mode ? { orchestration: { ship: { greptile: mode === 'none' ? { mode } : { mode, audience: 'internal', securityReview: 'declined' } } } } : {};
+  const config = name !== has[0]
+    ? { orchestration: { ship: { greptile: { mode: 'own', audience: 'internal', securityReview: 'declined' } } } }
+    : mode === 'explicit-bot'
+      ? { orchestration: { ship: { botChecks: ['Greptile Review'] } } }
+      : mode
+        ? { orchestration: { ship: { greptile: mode === 'none' ? { mode } : { mode, audience: 'internal', securityReview: 'declined' } } } }
+        : {};
   send({ type: 'file', encoding: 'base64', content: Buffer.from(JSON.stringify(config)).toString('base64') });
+} else if (args.includes('repos/test/product/contents/.greptile/config.json?ref=' + base)) {
+  console.error('gh: Not Found (HTTP 404)'); process.exit(1);
 } else if (args.includes('POST') && args.includes('repos/test/product/issues/1/comments')) {
   const saved = comments(), body = args.at(-1).slice('body='.length);
   saved.push({ id: saved.length + 1, body, created_at: '2026-12-05T00:00:00Z', user: { login: 'tester' } });
@@ -396,11 +404,22 @@ else process.exit(93);
   assert.match(saved[0].body, /Причина: Только тексты/);
   assert.match(run('on-demand', 'decide', decision).stdout, /already published/);
   fs.unlinkSync(comment);
-  const legacy = run('');
-  assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
+  // MONO-1519: unconfigured product (no greptile and no botChecks) does not call Greptile.
+  const unconfigured = run('');
+  assert.equal(unconfigured.status, 0, unconfigured.stdout + unconfigured.stderr);
+  assert.deepEqual(JSON.parse(unconfigured.stdout), { mentioned: false });
+  assert.equal(fs.existsSync(comment), false);
+  // Greptile mode=own without botChecks calls @greptileai once per head.
+  const ownRun = run('own');
+  assert.equal(ownRun.status, 0, ownRun.stdout + ownRun.stderr);
   assert.match(JSON.parse(fs.readFileSync(comment, 'utf8'))[0].body, /@greptileai review /);
-  assert.match(run('').stdout, /already called/);
+  assert.match(run('own').stdout, /already called/);
   assert.equal(JSON.parse(fs.readFileSync(comment, 'utf8')).length, 1);
+  // Explicit botChecks: ["Greptile Review"] without greptile also calls @greptileai.
+  fs.unlinkSync(comment);
+  const explicitBot = run('explicit-bot');
+  assert.equal(explicitBot.status, 0, explicitBot.stdout + explicitBot.stderr);
+  assert.match(JSON.parse(fs.readFileSync(comment, 'utf8'))[0].body, /@greptileai review /);
 });
 
 test('draft exits past a red check from the Greptile app, while a matching CI name is still a blocker', () => {

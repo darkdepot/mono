@@ -52,6 +52,25 @@ node scripts/pack-update.mjs enqueue --tag v<VERSION> \
 Для отката в Claude Code и отдельного шага Antigravity см.
 [инструкцию](references/install.md#plugin-updates).
 
+## В следующем выпуске
+
+- **Antigravity подключается по желанию:** `scripts/host-entry.mjs install` и `verify` без флагов больше не создают каталоги `~/.gemini` и не считают отсутствие Antigravity ошибкой. Точка входа Antigravity ставится и проверяется только при `--agy`, `--host agy` или если уже установлена; `--no-agy` продолжает действовать и побеждает. Установка и обновление через `pack-install.mjs --antigravity` работают как раньше.
+- **Greptile больше не ожидается по умолчанию:** в `scripts/settings-defaults.json` список `reviewBots.ship` теперь пуст (список узнаваемых ботов `reviewBots.recognized` не менялся — замечания бота, который всё же пришёл в PR, обрабатываются как раньше), а `settings-check.mjs` предлагает настроить Greptile только при наличии `.greptile/`, `greptile.json` или обязательной проверки Greptile в правилах ветки. Продукты с `orchestration.ship.greptile.mode` (`"own"` или `"on-demand"`) продолжают ждать `"Greptile Review"` без правок.
+- **Если продукт полагался на Greptile без явной настройки** (`orchestration.ship.greptile` и `orchestration.ship.botChecks` не были заданы), добавьте в `.agents/mono.config.json` (или `.agents/mono-workflow.config.json`) явный список `botChecks` в `orchestration.ship`:
+
+  ```json
+  {
+    "orchestration": {
+      "ship": {
+        "botChecks": ["Greptile Review"]
+      }
+    }
+  }
+  ```
+
+  Либо запишите режим командой `node scripts/settings-check.mjs apply --repo <путь> --greptile own|on-demand ...`.
+- **Обратная совместимость и откат:** прежние файлы настроек (включая старый ключ `tools`) читаются без ошибок; откат на `0.113.0` не требует правок конфигов.
+
 ## Обновление до 0.113.0
 
 Это облегчённый выпуск Mono: один короткий скилл исполнителя `mono:delivery` вместо `mono:implementation` и `mono:ship`, сжатый `mono:deploy` со слиянием одной командой, два пути в `mono:discovery` с передачей реальных случаев до исполнителя и QA, прямая запись артефактов в Linear, тонкий `mono:qa` без протокола сертификатов и короткая структурная проверка репозитория. При переходе с версии старше `0.112.0` сначала выполните раздел `0.112.0`.

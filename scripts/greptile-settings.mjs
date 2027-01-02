@@ -75,7 +75,7 @@ export function greptileBranchOffer(repo, github) {
     const detail = /\(HTTP \d{3}\)/.exec(error.stderr ?? '')?.[0] ?? '';
     return { reason: `не удалось прочитать правила основной ветки GitHub${detail ? ' ' + detail : ''}` };
   }
-  if (rules.required.length) return { reason: `основная ветка требует обязательные проверки: ${rules.required.join(', ')}` };
+  if (rules.required.length) return { required: rules.required, reason: `основная ветка требует обязательные проверки: ${rules.required.join(', ')}` };
   try {
     const current = readGreptileConfig(repo);
     return { branchConsent: digest({ ...rules.binding, greptileConfig: current.bytes }), current };

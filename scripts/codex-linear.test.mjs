@@ -6,13 +6,12 @@ import { test } from './test-fixtures/shard.mjs';
 import { orchestrationTools, toolConfigWarning } from './settings.mjs';
 import { configParseDeath } from './legacy-workers.mjs';
 
-test('the pack MCP list is the default, extend adds names, and replace keeps Linear', () => {
-  const defaults = ['linear', 'context7', 'exa', 'figma', 'wonder', 'paper', 'playwright'];
+test('MONO-1519: pack has no default MCP tools list, while legacy orchestration.tools and codex.mcpServers still parse', () => {
   const names = config => orchestrationTools(config).map(tool => tool.name);
   const legacy = { allow: ['context7', 'product_docs'] };
-  assert.deepEqual(names(), defaults);
-  assert.deepEqual(names({ orchestration: { codex: { mcpServers: legacy } } }), [...defaults, 'product_docs']);
-  assert.deepEqual(names({ orchestration: { tools: legacy } }), [...defaults, 'product_docs']);
+  assert.deepEqual(names(), []);
+  assert.deepEqual(names({ orchestration: { codex: { mcpServers: legacy } } }), ['context7', 'product_docs']);
+  assert.deepEqual(names({ orchestration: { tools: legacy } }), ['context7', 'product_docs']);
   const both = { orchestration: { codex: { mcpServers: legacy }, tools: { allow: ['other', 'linear', 'other'], mode: 'replace' } } };
   assert.deepEqual(names(both), ['linear', 'other']);
   assert.match(toolConfigWarning(both), /orchestration\.codex\.mcpServers.*orchestration\.tools/);
