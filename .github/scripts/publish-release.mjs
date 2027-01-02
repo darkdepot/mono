@@ -61,7 +61,12 @@ if (!match) fail(`invalid release tag: ${tag}`);
 const ver = match[1];
 if (!fs.existsSync(notesFile)) fail(`notes file not found: ${notesFile}`);
 
-const assetNames = [...PLATFORMS.map((p) => `mono-${ver}-${p}`), "SHA256SUMS.txt"];
+const assetNames = [
+  ...PLATFORMS.map((p) => `mono-${ver}-${p}`),
+  `mono-${ver}-pack.tar.gz`,
+  `mono-${ver}-manifest.json`,
+  "SHA256SUMS.txt",
+];
 const localPaths = new Map();
 const localSums = new Map();
 for (const name of assetNames) {
