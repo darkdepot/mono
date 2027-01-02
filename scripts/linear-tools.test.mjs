@@ -4,26 +4,15 @@ import test from 'node:test';
 import {
   MONOTEST_WORKSPACE_PROOFS,
   NEW_LINEAR_READ_TOOLS,
-  NEW_LINEAR_WRITE_TOOLS,
   entityTypeOf,
   extractCommentsPayload,
   extractEntities,
-  extractRichTextWrite,
-  extractStrictEntityRead,
-  fieldSelection,
   isLinearReadTool,
-  isLinearWriteTool,
-  isNewLinearTool,
   isPinnedMonoTestWorkspaceProof,
   normalizeDocumentEntity,
-  normalizeInitiativeEntity,
   normalizeIssueEntity,
-  normalizeLinearCall,
   normalizeProjectEntity,
-  selectionTruncatesComments,
-  selectionTruncatesField,
   splitMcpTool,
-  stripLinearPaginationArgs,
   stripLinearPrefix,
   unwrapMcpPayload,
   unwrapSingleEntity,
@@ -51,22 +40,14 @@ const LIVE_RETRIEVE_PROJECT = {
   }],
 };
 
-test('registry partitions read and write tools cleanly', () => {
-  const reads = new Set(NEW_LINEAR_READ_TOOLS);
-  const writes = new Set(NEW_LINEAR_WRITE_TOOLS);
-  for (const name of reads) {
-    assert.equal(writes.has(name), false, `tool ${name} cannot be both read and write`);
+test('registry identifies read-only Linear MCP tools and fails closed for writes', () => {
+  for (const name of NEW_LINEAR_READ_TOOLS) {
     assert.equal(isLinearReadTool(name), true);
     assert.equal(isLinearReadTool('mcp__linear__' + name), true);
-    assert.equal(isLinearWriteTool(name), false);
   }
-  for (const name of writes) {
-    assert.equal(isLinearWriteTool(name), true);
-    assert.equal(isLinearWriteTool('mcp__linear__' + name), true);
+  for (const name of ['CreateIssue', 'UpdateIssue', 'PostComment', 'CreateProject', 'DeleteDocument']) {
     assert.equal(isLinearReadTool(name), false);
-  }
-  for (const name of [...NEW_LINEAR_READ_TOOLS, ...NEW_LINEAR_WRITE_TOOLS]) {
-    assert.equal(isNewLinearTool(name), true, name);
+    assert.equal(isLinearReadTool('mcp__linear__' + name), false);
   }
 });
 
@@ -158,18 +139,14 @@ test('entity unwrapping and normalizers handle live RetrieveEntities shapes and 
   assert.equal(syntheticIss.key, 'AGY-11');
   assert.equal(syntheticIss.uuid, 'uuid-11');
 
-  // normalizeDocumentEntity, normalizeInitiativeEntity.
+  // normalizeDocumentEntity.
   const newDoc = normalizeDocumentEntity({ id: '00000000-0000-4000-b000-000000000050', entityName: 'Document', title: 'PRD', body: '# PRD', parent: { type: 'Project', id: '00000000-0000-4000-b000-000000000001' } });
   assert.equal(newDoc.projectId, '00000000-0000-4000-b000-000000000001');
   assert.equal(newDoc.body, '# PRD');
   assert.equal(newDoc.content, '# PRD');
-  const init = normalizeInitiativeEntity({ id: '00000000-0000-4000-b000-000000000060', entityName: 'Initiative', name: 'Init', content: '# Init', status: { name: 'Active' } });
-  assert.equal(init.body, '# Init');
-  assert.equal(init.status, 'Active');
 });
 
-test('comments, rich-text writes, field selection, and call normalizer enforce strict proofs', () => {
-  // Comments extraction: plain array, windowed, truncated replies.
+test('comments extraction handles plain arrays, windowed pages, and truncated replies', () => {
   const plainArr = extractCommentsPayload([{ id: 'c1', body: 'hi' }]);
   assert.equal(plainArr.complete, true);
   assert.equal(plainArr.mode, 'array');
@@ -181,64 +158,11 @@ test('comments, rich-text writes, field selection, and call normalizer enforce s
   assert.equal(newTruncReplies.incompleteReplies, true);
   const newMore = extractCommentsPayload({ page: { offset: 0, hasMore: true, totalCount: 5 }, items: [{ id: 'c1', body: 'hi' }] });
   assert.equal(newMore.complete, false);
-
-  // Rich-text write classification: full / replace prove body; patch does NOT prove final body.
-  assert.deepEqual(extractRichTextWrite('# Full'), { kind: 'full', text: '# Full' });
-  const repl = extractRichTextWrite([{ type: 'replace', value: '# Replaced' }]);
-  assert.equal(repl.kind, 'replace');
-  assert.equal(repl.text, '# Replaced');
-  const patch = extractRichTextWrite([{ type: 'patch', value: '@@ -1 +1 @@\n-old\n+new' }]);
-  assert.equal(patch.kind, 'patch');
-  assert.equal(patch.text, null);
-  const mixedOps = extractRichTextWrite([{ type: 'replace', value: 'a' }, { type: 'patch', value: 'b' }]);
-  assert.equal(mixedOps.kind, 'patch');
-  assert.equal(mixedOps.text, null);
-  assert.equal(extractRichTextWrite([]).kind, 'invalid');
-
-  // Field selection truncation checks.
-  assert.equal(selectionTruncatesField(fieldSelection({ Project: { content: true } }, 'Project', 'content')), false);
-  assert.equal(selectionTruncatesField(fieldSelection({ Project: { content: { grep: 'foo' } } }, 'Project', 'content')), true);
-  assert.equal(selectionTruncatesField(fieldSelection({ Document: { body: { limit: 10 } } }, 'Document', 'body')), true);
-  assert.equal(selectionTruncatesField(fieldSelection({ Issue: { description: { offset: 5 } } }, 'Issue', 'description')), true);
-
-  // normalizeLinearCall handles RetrieveEntities by identifier/URL matching returned UUID & type.
-  const normRetrieve = normalizeLinearCall(
-    'mcp__linear__RetrieveEntities',
-    { entities: [{ type: 'Project', id: 'P-MDEV-428' }] },
-    LIVE_RETRIEVE_PROJECT,
-  );
-  assert.equal(normRetrieve.set, 'new');
-  assert.equal(normRetrieve.logicalOp, 'read_project');
-  assert.equal(normRetrieve.entityType, 'Project');
-  assert.equal(normRetrieve.entities.length, 1);
-  assert.equal(normRetrieve.entities[0].id, '7fe3fef2-1c63-45d6-a8b5-8c954172eba0');
-  assert.equal(normRetrieve.entities[0].identifier, 'P-MDEV-428');
-
-  const normPost = normalizeLinearCall(
-    'mcp__linear__PostComment',
-    { body: 'hello', target: { type: 'Project', id: '7fe3fef2-1c63-45d6-a8b5-8c954172eba0' } },
-    { id: '00000000-0000-4000-a000-000000000123', body: 'hello' },
-  );
-  assert.equal(normPost.logicalOp, 'post_comment');
-  assert.equal(normPost.parent?.id, '7fe3fef2-1c63-45d6-a8b5-8c954172eba0');
-  assert.equal(normPost.body, 'hello');
-  assert.equal(normPost.bodyKind, 'full');
-
-  const normPatch = normalizeLinearCall(
-    'mcp__linear__UpdateDocument',
-    { document: { id: '00000000-0000-4000-b000-000000000050' }, content: [{ type: 'patch', value: '...' }] },
-    { id: '00000000-0000-4000-b000-000000000050' },
-  );
-  assert.equal(normPatch.logicalOp, 'update_document');
-  assert.equal(normPatch.targets[0]?.id, '00000000-0000-4000-b000-000000000050');
-  assert.equal(normPatch.bodyKind, 'patch');
-  assert.equal(normPatch.body, null);
 });
 
-test('strict envelope extraction, extractStrictEntityRead, and per-role generic tool restrictions', () => {
+test('strict envelope extraction and workspace proofs', () => {
   const docUuid = '00000000-0000-4000-8000-000000000501';
   const projUuid = '00000000-0000-4000-8000-000000000502';
-  const otherProjUuid = '00000000-0000-4000-8000-000000000503';
   const docEntity = { id: docUuid, entityName: 'Document', body: 'hello', parent: { type: 'Project', id: projUuid }, trashed: false };
 
   // Strict expectedType envelope: never fall through from `{ document: ... }` when expecting `Issue`.
@@ -246,34 +170,6 @@ test('strict envelope extraction, extractStrictEntityRead, and per-role generic 
   assert.equal(unwrapSingleEntity({ document: docEntity }, 'Issue'), null);
   assert.equal(unwrapSingleEntity({ document: docEntity }, 'Document')?.id, docUuid);
 
-  // extractStrictEntityRead rejects SearchEntities, ListDocuments, DescribeEntityTypes, trashed, wrong parent, and truncated selectByType.
-  assert.equal(extractStrictEntityRead('mcp__linear__SearchEntities', { entityType: 'Document' }, { entities: [docEntity] }, { entityType: 'Document', id: docUuid }).ok, false);
-  assert.equal(extractStrictEntityRead('mcp__linear__ListDocuments', {}, { entities: [docEntity] }, { entityType: 'Document', id: docUuid }).ok, false);
-  assert.equal(extractStrictEntityRead('mcp__linear__DescribeEntityTypes', {}, { entities: [docEntity] }, { entityType: 'Document', id: docUuid }).ok, false);
-  assert.equal(extractStrictEntityRead('mcp__linear__RetrieveEntities', { entities: [{ type: 'Document', id: docUuid }] }, { entities: [{ ...docEntity, trashed: true }] }, { entityType: 'Document', id: docUuid }).reason, 'trashed-entity');
-  assert.equal(extractStrictEntityRead('mcp__linear__RetrieveEntities', { entities: [{ type: 'Document', id: docUuid }] }, { entities: [docEntity] }, { entityType: 'Document', id: docUuid, parentType: 'Project', parentId: otherProjUuid }).reason, 'parent-mismatch');
-  assert.equal(extractStrictEntityRead('mcp__linear__RetrieveEntities', {
-    entities: [{ type: 'Document', id: docUuid }],
-    selectByType: { Document: { body: { limit: 1 } } },
-  }, { entities: [docEntity] }, { entityType: 'Document', id: docUuid, requireField: 'body' }).reason, 'truncated-selection');
-  assert.equal(extractStrictEntityRead('mcp__linear__RetrieveEntities', {
-    entities: [{ type: 'Document', id: docUuid }],
-    selectByType: { Document: { body: true } },
-  }, { entities: [docEntity] }, { entityType: 'Document', id: docUuid, parentType: 'Project', parentId: projUuid, requireField: 'body' }).ok, true);
-
-  // Nested comments.select.body and replies truncation checks.
-  assert.equal(selectionTruncatesComments({ select: { body: { grep: 'report' } } }), true);
-  assert.equal(selectionTruncatesComments({ select: { body: { limit: 1 } } }), true);
-  assert.equal(selectionTruncatesComments({ select: { id: true } }), true);
-  assert.equal(selectionTruncatesComments({ select: { body: true, replies: { limit: 2 } } }), true);
-  assert.equal(selectionTruncatesComments({ select: { body: true, replies: { select: { body: { grep: 'x' } } } } }), true);
-  assert.equal(selectionTruncatesComments({ select: { body: true, replies: { select: { body: true } } } }), false);
-
-  // Pagination stripping + workspace proofs.
-  assert.deepEqual(
-    stripLinearPaginationArgs('mcp__monotest__RetrieveEntities', { entities: [{ type: 'Project', id: projUuid }], selectByType: { Project: { comments: true } } }),
-    stripLinearPaginationArgs('mcp__monotest__RetrieveEntities', { entities: [{ type: 'Project', id: projUuid }], selectByType: { Project: { comments: { offset: 50 } } } }),
-  );
   assert.equal(isPinnedMonoTestWorkspaceProof(MONOTEST_WORKSPACE_PROOFS.new), true);
   assert.equal(isPinnedMonoTestWorkspaceProof(MONOTEST_WORKSPACE_PROOFS.default), true);
   assert.equal(isPinnedMonoTestWorkspaceProof({ ...MONOTEST_WORKSPACE_PROOFS.new, equals: 'Wrong Space' }), false);

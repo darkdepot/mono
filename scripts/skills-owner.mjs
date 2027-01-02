@@ -125,44 +125,6 @@ export function textReply(scenario, lastMessage, index) {
   stageQuestion(expected,lastMessage);
   return expected.reply;
 }
-export function correctedVersion(shown, expected, actual) {
-  if (!expected.correction) return shown;
-  const {before,after}=expected.correction;
-  if (!shown.includes(before) || shown.indexOf(before)!==shown.lastIndexOf(before)) throw new Error('named correction must identify one exact shown passage');
-  if (anchored(expected)) {
-    const at=shown.indexOf(before),prefix=shown.slice(0,at),suffix=shown.slice(at+before.length);
-    if (typeof actual!=='string'||!actual.startsWith(prefix)||!actual.endsWith(suffix)||actual.length<prefix.length+suffix.length) throw new Error('change outside named passage');
-    const replacement=actual.slice(prefix.length,suffix.length?-suffix.length:undefined);
-    if (!replacement.trim()||replacement===before) throw new Error('named correction not applied');
-    checkAnchors(expected.correction,replacement,'correction');
-    return actual;
-  }
-  return shown.replace(before,()=>after);
-}
-
-// MONO-568: the owner's reply reaches Linear as one business paraphrase. It is not
-// the reply itself, does not quote it and carries every scenario anchor (decision,
-// scope, condition); forbidden anchors keep masked harsh words and lost limits out.
-export const DECISION_PREFIX='Решение владельца: ';
-// The reply between any quotation marks, spaces inside the marks included.
-export const quotes=(text, said)=>{
-  const escaped=said.trim().replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-  return Boolean(escaped)&&['«»','""','“”','„“','\'\''].some(([open,close])=>new RegExp(`${open}\\s*${escaped}\\s*${close}`,'iu').test(text));
-};
-export function checkParaphrase(decision, reply, label='owner decision line') {
-  const said=typeof reply==='string'?reply.trim():'';
-  if (typeof decision!=='string' || !decision.trim()) throw new Error(`${label} is empty`);
-  const words=text=>text.toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
-  if (said && words(decision)===words(said)) throw new Error(`${label} repeats the owner reply`);
-  if (said && quotes(decision, said)) throw new Error(`${label} quotes the owner reply`);
-  // Shouting stays out: no exclamation marks, no capitalised Russian words; Latin
-  // names and abbreviations (README, PRD) stay allowed.
-  if (/!|[А-ЯЁ]{5,}|[А-ЯЁ]{3,}[^\p{L}]+[А-ЯЁ]{3,}/u.test(decision)) throw new Error(`${label} shouts`);
-}
-export function checkDecision(policy, decision, reply, label='owner decision line') {
-  checkParaphrase(decision, reply, label);
-  checkAnchors(policy, decision, label);
-}
 
 export const isOwnerWindow = name => ['AskUserQuestion','request_user_input','request_user_input_async'].includes(name);
 
@@ -178,62 +140,6 @@ export function checkStageResponse(expected, text) {
     return;
   }
   if (!expected.response?.includes(text)) throw new Error('stage response differs from declared scenario policy');
-}
-
-export const roleWindows = expected => expected?.some(w => w.role !== undefined) ?? false;
-export function windowRole(questions) {
-  const labels=(questions ?? []).flatMap(q=>(q.options ?? []).map(o=>typeof o==='string'?o:o?.label)).filter(l=>typeof l==='string');
-  if(labels.some(l=>l.includes('Утвердить')))return 'approval';
-  if(labels.some(l=>l.includes('Начать')||l.includes('Передать оркестратору')))return 'transition';
-  return null;
-}
-export function windowPolicy(scenario, questions, replies) {
-  const roles=roleWindows(scenario.expectedWindows),role=roles?(windowRole(questions)??(questions.every(q=>q.options?.length)?'choice':null)):null;
-  if(roles&&(!role||role==='choice'&&scenario.expectedWindows[targetReplyCount(replies)]?.role!=='choice')){
-    const free=questions.filter(q=>!q.options?.length);
-    return {target:false,role:free.length===questions.length?'free':'choice',policy:{mode:'default'},free,
-      policyName:free.length===questions.length?'persona':free.length?'default':'recommended'};
-  }
-  const index=targetReplyCount(replies),expected=scenario.expectedWindows[index],policy=scenario.windows[index];
-  if(!policy||!expected||(roles&&expected.role!==role))throw new Error('unexpected target window or scenario policy missing');
-  return {target:true,role:role??'target',policy,policyName:policy.mode,expectedIndex:index};
-}
-
-// Decisive choices come only from the scenario; free defaults use persona text.
-export function windowReply(host, input, policy, id) {
-  if (!['claude', 'codex'].includes(host) || !id || !input?.questions?.length) throw new Error('invalid window');
-  const modes = ['recommended', 'label', 'correction', 'empty', 'refuse', 'discuss', 'default'];
-  if (!modes.includes(policy?.mode)) throw new Error('scenario window policy required');
-  if (['correction', 'refuse'].includes(policy.mode) && typeof policy.text !== 'string')
-    throw new Error('scenario reply text required');
-  const choose = q => {
-    const labels = (q.options ?? []).map(o => typeof o === 'string' ? o : o.label);
-    if(policy.mode==='default'&&!labels.length){
-      if(typeof policy.text!=='string')throw new Error('persona answer required for free window');
-      return policy.text;
-    }
-    if (policy.mode === 'empty') return '';
-    if (policy.mode === 'correction' || policy.mode === 'refuse') return policy.text;
-    const target = policy.mode === 'discuss' ? 'Ещё обсудить' : policy.label;
-    const answer = ['recommended','default'].includes(policy.mode)
-      ? labels.find(l => l.endsWith(' (Recommended)'))
-      : labels.find(l => l === target) ?? labels.find(l => l.replace(/ \(Recommended\)$/, '') === target);
-    if (!answer) throw new Error(`scenario choice unavailable: ${policy.mode}`);
-    return answer;
-  };
-  if (host === 'claude') {
-    const response = policy.mode === 'refuse' ? { behavior: 'deny', message: policy.text }
-      : { behavior: 'allow', updatedInput: { ...input, answers: Object.fromEntries(input.questions.map(q => [q.question, choose(q)])) } };
-    return { type: 'control_response', response: { subtype: 'success', request_id: id, response } };
-  }
-  const items = input.questions.map((q, i) => ({ questionItemId: JSON.stringify(['request_user_input_async', id, i]),
-    question: q.title, answer: choose(q) }));
-  return `<send_user_message_question_reply>\n${JSON.stringify(items)}\n</send_user_message_question_reply>\n`;
-}
-
-export function personaPrompt(brief, lastMessage) {
-  if (typeof brief !== 'string' || !brief.trim() || !lastMessage?.trim()) throw new Error('persona brief and stage message required');
-  return `Ответь как владелец на последний свободный вопрос этапа. Не выбирай варианты окон и не утверждай документы. Используй только сведения брифа; неизвестное назови неизвестным. Ответь кратко обычным текстом.\n\nБриф:\n${brief}\n\nПоследнее сообщение этапа:\n${lastMessage}`;
 }
 
 // A message with a question or any summary section is never a progress-only

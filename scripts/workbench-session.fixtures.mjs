@@ -17,7 +17,7 @@ import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWork
 import { agyTreeDigest } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { checkWatcher, registeredCheckout, registrations, selectProduct } from './workbench-products.mjs';
-import { NEW_LINEAR_READ_TOOLS, NEW_LINEAR_WRITE_TOOLS } from './linear-tools.mjs';
+import { NEW_LINEAR_READ_TOOLS } from './linear-tools.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { customProfileName, NOT_INSTALLED } from './workbench-profiles.mjs';
 import { createWorkbenchRunner } from './test-fixtures/workbench-runner.mjs';
@@ -68,7 +68,7 @@ const reTeam = (id = 'Q') => ({ entities: [{ type: 'Team', id }], selectByType: 
 const reProj = (id = record.id) => ({ entities: [{ type: 'Project', id }], selectByType: { Project: { identifier: true, url: true, teams: true, leadTeam: true } } });
 const reIssue = (id = task.id, extra = {}) => ({ entities: [{ type: 'Issue', id }], selectByType: { Issue: { identifier: true, url: true, project: true, team: true, description: true, ...extra } } });
 const linear = 'mcp__linear__';
-const allLinearMcp = [...NEW_LINEAR_READ_TOOLS, ...NEW_LINEAR_WRITE_TOOLS].sort().map(name => linear + name);
+const allLinearMcp = [...NEW_LINEAR_READ_TOOLS, 'CreateIssue', 'UpdateIssue', 'CreateProject', 'UpdateProject', 'CreateDocument', 'UpdateDocument', 'PostComment', 'EditComment', 'CreateIssueLabel'].sort().map(name => linear + name);
 const session = '00000000-0000-4000-b000-000000000004';
 const codexApp = '/Users/operator/.linear/local-coding-worker/agent-packages/fixture/release/bin/codex';
 const write = (file, value) => {
