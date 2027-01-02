@@ -112,7 +112,7 @@ PASS только при успехе обоих грейдеров; вызов 
 Локально, без агентов:
 
 ```bash
-node --test scripts/implementation-report.test.mjs scripts/implement-evals.test.mjs
+node --test scripts/implement-evals.test.mjs
 ```
 
 Тесты проверяют зелёный/красный код, устаревший успех при том же HEAD, захват/отчёты,

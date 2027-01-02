@@ -4,11 +4,11 @@
 
 ## Отчёт исполнителя
 
-Форматы капсул фаз, запросов круга, финальных отчётов `green`/`parked`, `verification_items` и словарь причин парковки заданы в `<корень>/references/worker-contract.md` (Worker Report).
+В прямых видимых сессиях исполнитель возвращает итог сообщением сессии оркестратора; прежние форматы капсул фаз, финальных отчётов `green`/`parked`, `verification_items` и словарь причин парковки для чтения старых файлов заданы в `<корень>/references/worker-contract.md` (Worker Report).
 
 ## Реестр исполнителей (workers.json)
 
-Путь: `~/.mono/orchestrator/<product>/workers.json` (управляют оркестратор и скрипты, исполнители не трогают).
+Путь: `~/.mono/orchestrator/<product>/workers.json` (устаревший реестр: новые запуски в него не пишутся, сохраняется только на чтение старых записей, исполнители не трогают).
 
 ```json
 {
@@ -46,7 +46,7 @@
 
 ### Происхождение модели
 
-Фиксируй `model_policy` (намерение) и `model_launch` (факт, неизвестное как JSON `null`; для `transport` и `model_launch.case` также допустимы `claude-cli` и `agy-cli`):
+В сохранённых старых записях поля `model_policy` (намерение) и `model_launch` (факт, неизвестное как JSON `null`; для `transport` и `model_launch.case` также встречаются `claude-cli` и `agy-cli`) читаются так:
 - `codex-cli` / `claude-cli` / `agy-cli`: точные флаги, `effort_source: "explicit"`, `actual_model: null` если не сообщена.
 - `fallback`: псевдоним в `model_parameter`, `effort_parameter: null`, `effort_source: "runtime-default"`, `actual_model: null`.
 - `claude-code-desktop`: неизвестные параметры `null`, `effort_source: "unknown"`, `actual_model: null`, `evidence: "manually selected, actual model unverified"`.
@@ -64,7 +64,7 @@
 }
 ```
 
-Новые запуски и продолжения останавливает только `halt: true` (не трогая запущенных исполнителей); `state` (`active` | `draining` | `idle`) отражает режим волны, а тишина перед несовместимым обновлением требует `state: "idle"` и пустой `workers.json`.
+В старом волновом режиме `halt: true` останавливал новые запуски (не трогая запущенных исполнителей), `state` (`active` | `draining` | `idle`) отражал режим волны, а тишина перед несовместимым обновлением требовала `state: "idle"` и пустой `workers.json`.
 
 ## Запись журнала (ledger.md)
 
@@ -72,11 +72,11 @@
 
 ```text
 ## <YYYY-MM-DD>
-- <ISO time> <ISSUE-KEY> dispatched: <stage>, worker `<ISSUE-KEY>: <stage>`
+- <ISO time> <ISSUE-KEY> started: <stage>, session `<название сессии>`
 - <ISO time> <ISSUE-KEY> решил сам: <decision> (<one-line reason>)
 - <ISO time> <ISSUE-KEY> user decision: <decision>
 - <ISO time> <ISSUE-KEY> landed/deployed: <PR/SHA + evidence>
 - <ISO time> blocker: <exact blocker and what is needed>
 ```
 
-Пишут оркестратор и его скрипты, без рутинного опроса; исполнители не трогают. Фазы доставки сохраняют `stage: "mono-deliver"`. `attempts.json` сохраняет историю старых попыток.
+Пишут оркестратор и его скрипты, без рутинного опроса; исполнители не трогают. В старых записях доставки сохраняется `stage: "mono-deliver"`, а `attempts.json` хранит историю старых попыток.
