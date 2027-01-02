@@ -83,10 +83,10 @@
       }
     },
     "docs/stages/discovery.md": {
-      "version": "0.72.0",
+      "version": "0.112.0",
       "sources": {
-        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
-        "skills/discovery/SKILL.md": "f27102ff36d1ccba1bdf1d946dd0d75634c27bdfbf67a91a9ca842770dabf84c"
+        "references/lifecycle.md": "cded6e65c9b53f215683f3a425fc629352486de387aac91f1e3fce51e5703a92",
+        "skills/discovery/SKILL.md": "514ef53af31b2e602095e7cee5ac482c3939e23f68ca6a57cd29cfee1981662b"
       }
     },
     "docs/stages/handoff.md": {
