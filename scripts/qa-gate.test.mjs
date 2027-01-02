@@ -25,7 +25,7 @@ import {
   polishRemarks,
   readRemarks,
 } from './qa-remarks.mjs';
-import { releaseScope, recordDirectLiveRun, recordDirectScreenItems, recordDirectScreenCheck, sleepCheck } from './orchestrator/qa.mjs';
+import { releaseScope, recordDirectLiveRun, sleepCheck } from './orchestrator/qa.mjs';
 import { resolveNativeBin } from './mono-parity.mjs';
 
 const QA_CLI = path.resolve('scripts/orchestrator/qa.mjs');
@@ -276,9 +276,9 @@ test('screen-items -> screen-check -> mono qa polish-remarks -> mono qa close-po
       { id: 'L2', outcome: 'remark', actual: 'regular title', evidence: [ev] },
     ],
   }));
-  const rItems = runQa('screen-items', '--root', root, '--issue', srcIssue, '--head', HEAD, '--items', itemsFile);
+  const rItems = runMonoQa(['screen-items', '--root', root, '--issue', srcIssue, '--head', HEAD, '--items', itemsFile]);
   assert.equal(rItems.status, 0, rItems.stderr);
-  const rCheck = runQa('screen-check', '--root', root, '--issue', srcIssue, '--head', HEAD, '--findings', findingsFile, '--report', `https://linear.app/example/issue/${srcIssue}#comment-1`);
+  const rCheck = runMonoQa(['screen-check', '--root', root, '--issue', srcIssue, '--head', HEAD, '--findings', findingsFile, '--report', `https://linear.app/example/issue/${srcIssue}#comment-1`]);
   assert.equal(rCheck.status, 0, rCheck.stderr);
 
   const sourcesFile = path.join(root, 'sources.json');
@@ -484,16 +484,21 @@ test('orchestrator/qa.mjs surviving CLI utilities work on symlinked /tmp roots w
   const liveFile = recordDirectLiveRun({ root, issue: ISSUE, head: HEAD, outcome: 'passed', report: REPORT_URL });
   assert.equal(fs.existsSync(liveFile), true);
 
-  // screen-items + screen-check work directly.
-  const itemsFile = path.join(root, 'items.json');
-  const shot = path.join(root, 'ev.png');
-  fs.writeFileSync(shot, 'png');
-  fs.writeFileSync(itemsFile, JSON.stringify([{ id: 'A1', source: 'task', artboard: 'Home', mode: 'default', expectation: 'Button visible' }]));
-  assert.ok(fs.existsSync(recordDirectScreenItems({ root, issue: ISSUE, head: HEAD, items: itemsFile })));
-  const findingsFile = path.join(root, 'findings.json');
-  fs.writeFileSync(findingsFile, JSON.stringify({ items: [{ id: 'A1', outcome: 'passed', evidence: [shot] }] }));
-  const checked = recordDirectScreenCheck({ root, issue: ISSUE, head: HEAD, findings: findingsFile, report: REPORT_URL });
-  assert.equal(checked.outcome, 'passed');
+  // screen-items + screen-check work via native bin/mono qa.
+  if (NATIVE.bin) {
+    const itemsFile = path.join(root, 'items.json');
+    const shot = path.join(root, 'ev.png');
+    fs.writeFileSync(shot, 'png');
+    fs.writeFileSync(itemsFile, JSON.stringify([{ id: 'A1', source: 'task', artboard: 'Home', mode: 'default', expectation: 'Button visible' }]));
+    const itemsOut = runMonoQa(['screen-items', '--root', root, '--issue', ISSUE, '--head', HEAD, '--items', itemsFile]);
+    assert.equal(itemsOut.status, 0, itemsOut.stderr);
+    assert.ok(fs.existsSync(JSON.parse(itemsOut.stdout).file));
+    const findingsFile = path.join(root, 'findings.json');
+    fs.writeFileSync(findingsFile, JSON.stringify({ items: [{ id: 'A1', outcome: 'passed', evidence: [shot] }] }));
+    const checkOut = runMonoQa(['screen-check', '--root', root, '--issue', ISSUE, '--head', HEAD, '--findings', findingsFile, '--report', REPORT_URL]);
+    assert.equal(checkOut.status, 0, checkOut.stderr);
+    assert.equal(JSON.parse(checkOut.stdout).outcome, 'passed');
+  }
 
   // sleep-check handles journal text and null journal cleanly.
   assert.equal(sleepCheck({ from: '2026-01-01T00:00:00Z', to: '2026-01-01T01:00:00Z', journal: null }).sleep, null);
@@ -503,7 +508,7 @@ test('orchestrator/qa.mjs surviving CLI utilities work on symlinked /tmp roots w
   assert.match(qaRecipeDigest(RECIPE_CONFIG), /^[a-f0-9]{64}$/);
 
   // Removed ceremony and migrated commands return usage error.
-  for (const removed of ['open', 'publish', 'progress', 'publication-body', 'confirm-publication', 'state-write', 'rollback-check', 'polish-remarks', 'close-polish']) {
+  for (const removed of ['open', 'publish', 'progress', 'publication-body', 'confirm-publication', 'state-write', 'rollback-check', 'polish-remarks', 'close-polish', 'design-snapshot', 'screen-compare', 'screen-items', 'screen-check', 'screen-accept']) {
     const res = runQa(removed, '--root', root);
     assert.notEqual(res.status, 0, `${removed} must be removed`);
   }

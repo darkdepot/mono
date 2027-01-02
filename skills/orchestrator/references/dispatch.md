@@ -4,7 +4,7 @@
 
 - **Задание исполнителю:**
   - ссылка на задачу в Linear и запись пакета;
-  - при макете — собери снимок `node '<корень>/scripts/orchestrator/qa.mjs' design-snapshot --root <root> --issue <KEY> --config <конфиг> --issue-file <файл> --dump <папка> --project-id <uuid>` (`--issue-file` — описание задачи в Markdown, не JSON; доводка: `--polish-of <KEY>`) и передай пути `design.json`, `design/` и правил вкуса;
+  - при макете — собери снимок `'<корень>/bin/mono' qa design-snapshot --root <root> --issue <KEY> --config <конфиг> --issue-file <файл> --dump <папка> --project-id <uuid>` (`--issue-file` — описание задачи в Markdown, не JSON; доводка: `--polish-of <KEY>`) и передай пути `design.json`, `design/` и правил вкуса;
   - база `origin/main`, ветка, черновой PR по `<корень>/templates/pr-body.md`, проверки и ожидание CI (`gh pr checks <N> --watch --fail-fast`; внешний сбой исполнитель перезапускает один раз, второе падение решает оркестратор);
   - границы, запрет тестовых записей на боевом (`AGENTS.md`), без личных путей, секретов и подписей ИИ;
   - вернуть сообщением: ссылку на PR, полный `HEAD`, таблицу «критерий: статус: чем доказано», решения и непроверенное.
