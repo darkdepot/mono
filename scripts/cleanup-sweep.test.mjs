@@ -180,49 +180,79 @@ test("MONO-1252 review folders saved before the Mono folder moved still find the
   assert.equal(fs.existsSync(path.join(next, "evidence/product/review-sessions/done")), false);
 });
 
-test("MONO-1180 QA copies of merged tasks go, evidence, .env, foreign repositories and open passes stay", async t => {
-  const f = makeFixture(t), task = f.task("MONO-1"), running = f.task("MONO-2"), qa = path.join(f.root, "qa/MONO-1"), pass = path.join(qa, task.head);
-  const clone = (target, head) => { fs.mkdirSync(path.dirname(target), { recursive: true }); git(f.repo, "clone", "-q", "--no-local", f.repo, target); git(target, "checkout", "-q", "--detach", head); return target; };
+test("MONO-1180 QA copies of merged tasks go, evidence, .env, foreign repositories and unmerged passes stay", async t => {
+  const f = makeFixture(t), task = f.task("MONO-1"), running = f.task("MONO-2", { mode: "retry" }), qa = path.join(f.root, "qa/MONO-1"), pass = path.join(qa, task.head);
+  const oldTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  const ageDir = dir => fs.utimesSync(dir, oldTime, oldTime);
+  const clone = (target, head) => { fs.mkdirSync(path.dirname(target), { recursive: true }); git(f.repo, "clone", "-q", "--no-local", f.repo, target); git(target, "checkout", "-q", "--detach", head); ageDir(target); return target; };
   const plain = clone(path.join(pass, "copy"), task.head), env = clone(path.join(qa, "live/copy"), task.head), dirty = clone(path.join(qa, "dirty"), task.head);
   const ahead = clone(path.join(qa, "ahead"), task.head), scratch = path.join(qa, "scratch"), linked = clone(path.join(qa, "linked"), task.head);
   writeFile(path.join(env, ".env")); writeFile(path.join(env, "node_modules/a.js")); writeFile(path.join(dirty, "note.txt"));
   git(ahead, "checkout", "-q", "-b", "tester"); git(ahead, "commit", "-q", "--allow-empty", "-m", "tester"); git(ahead, "checkout", "-q", "--detach", task.head);
   fs.mkdirSync(scratch); git(scratch, "init", "-q"); git(scratch, "commit", "-q", "--allow-empty", "-m", "own");
   git(linked, "worktree", "add", "-q", "--detach", path.join(f.scratch, "side"));
+  for (const dir of [env, dirty, ahead, scratch, linked]) ageDir(dir);
   writeFile(path.join(qa, "host-mutex.db")); writeFile(path.join(pass, "report.md")); writeFile(path.join(pass, "video.mp4"));
   const ids = [1, 2, 3].map(n => `00000000-0000-4000-8000-00000000000${n}`);
-  const workspace = (issue, head, launchId, suffix) => {
+  const workspace = (issue, head, launchId, suffix, stale = false) => {
     const target = path.join(f.state, "qa-copies.noindex", `${issue}-${suffix}`);
-    writeFile(path.join(target, "copy/file")); writeJson(path.join(f.root, "qa", issue, head, `workspace-${launchId}.json`), { path: target, issue, head, scope: "task", launchId });
+    const record = path.join(f.root, "qa", issue, head, `workspace-${launchId}.json`);
+    writeFile(path.join(target, "copy/file")); writeJson(record, { path: target, issue, head, scope: "task", launchId });
+    if (stale) { ageDir(target); ageDir(record); }
     return target;
   };
   const runDir = path.join(f.root, "qa/MONO-2", running.head), runCopy = clone(path.join(runDir, "copy"), running.head);
-  const over = workspace("MONO-1", task.head, ids[0], "aaaaaa"), crashed = workspace("MONO-2", running.head, ids[1], "bbbbbb"), current = workspace("MONO-2", running.head, ids[2], "cccccc");
-  writeJson(path.join(pass, "task-launch.json"), { id: ids[0] }); writeJson(path.join(pass, "task-publication.json"), {});
-  writeJson(path.join(runDir, "task-launch.json"), { id: ids[2] });
+  const over = workspace("MONO-1", task.head, ids[0], "aaaaaa", true), current = workspace("MONO-2", running.head, ids[2], "cccccc", false);
 
   const result = await sweep(f.root, { askMerged: none });
-  for (const target of [plain, over, crashed]) assert.equal(fs.existsSync(target), false, target);
+  for (const target of [plain, over]) assert.equal(fs.existsSync(target), false, target);
   for (const target of [dirty, ahead, scratch, linked, runCopy, current, path.join(pass, "report.md"), path.join(pass, "video.mp4"), path.join(env, ".env"), path.join(env, ".git")])
     assert.equal(fs.existsSync(target), true, target);
   assert.equal(actionOf(result, env), "trim");
   assert.equal(fs.existsSync(path.join(env, "node_modules")), false);
 });
 
-test("MONO-1180 a QA copy stays when its commits are not in the merged history or a pass opens during the sweep", async t => {
+test("MONO-1180 a QA copy stays when its commits are not in the merged history", async t => {
   const f = makeFixture(t), task = f.task("MONO-1"), other = f.task("MONO-3", { mode: "retry" }), qa = path.join(f.root, "qa/MONO-1");
-  const clone = (name, head) => { const target = path.join(qa, name); fs.mkdirSync(qa, { recursive: true }); git(f.repo, "clone", "-q", "--no-local", f.repo, target); git(target, "checkout", "-q", "--detach", head); return target; };
+  const oldTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  const clone = (name, head) => { const target = path.join(qa, name); fs.mkdirSync(qa, { recursive: true }); git(f.repo, "clone", "-q", "--no-local", f.repo, target); git(target, "checkout", "-q", "--detach", head); fs.utimesSync(target, oldTime, oldTime); return target; };
   const plain = clone("plain", task.head), unmerged = clone("unmerged", other.head), reflog = clone("reflog", task.head), amended = clone("amended", task.head);
   git(reflog, "commit", "-q", "--allow-empty", "-m", "tester"); git(reflog, "checkout", "-q", "--detach", task.head);
   git(amended, "merge", "-q", "--no-edit", other.head); git(amended, "commit", "-q", "--amend", "--allow-empty", "-m", "tester");
-  const pass = path.join(qa, "e".repeat(40)), open = name => () => { writeJson(path.join(pass, name), {}); return new Set(); };
-  for (const name of ["task-launch.json", "task-progress.json"]) {
-    await sweep(f.root, { askMerged: open(name) });
-    assert.equal(fs.existsSync(plain), true, name);
-    fs.rmSync(pass, { recursive: true });
-  }
+  for (const dir of [unmerged, reflog, amended]) fs.utimesSync(dir, oldTime, oldTime);
   await sweep(f.root, { askMerged: none });
   assert.deepEqual([plain, unmerged, reflog, amended].map(dir => fs.existsSync(dir)), [false, true, true, true]);
+});
+
+test("MONO-1507 sweep keeps a qa.mjs copy younger than 7 days and removes it once older than 7 days", async t => {
+  const f = makeFixture(t), task = f.task("MONO-1");
+  const qaCli = path.resolve("scripts/orchestrator/qa.mjs");
+  const res = spawnSync(process.execPath, [qaCli, "copy", "--root", f.root, "--issue", "MONO-1", "--head", task.head, "--source", task.worktree, "--mode", "given-version"], {
+    encoding: "utf8",
+    env: { ...process.env, MONO_HOST: "cli" },
+  });
+  assert.equal(res.status, 0, res.stderr);
+  const created = JSON.parse(res.stdout);
+  const recordFile = path.join(f.root, "qa/MONO-1", task.head, `workspace-${created.launchId}.json`);
+  assert.equal(fs.existsSync(created.copy), true);
+  assert.equal(fs.existsSync(created.workspace), true);
+  assert.equal(fs.existsSync(recordFile), true);
+
+  // Immediately after qa.mjs copy AND at 4 days (< 7 days), sweep MUST keep the copy even for a merged task.
+  await sweep(f.root, { askMerged: none });
+  assert.equal(fs.existsSync(created.workspace), true, "fresh QA workspace stays during active pass");
+  assert.equal(fs.existsSync(created.copy), true, "fresh QA copy stays during active pass");
+  const fourDaysAgo = new Date(Date.now() - 4 * 24 * 60 * 60 * 1000);
+  for (const target of [created.copy, created.workspace, recordFile]) fs.utimesSync(target, fourDaysAgo, fourDaysAgo);
+  await sweep(f.root, { askMerged: none });
+  assert.equal(fs.existsSync(created.workspace), true, "4-day QA workspace (< 7 days) still stays");
+
+  // Once older than 7 days, sweep cleans the copy and workspace record.
+  const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  for (const target of [created.copy, created.workspace, recordFile]) fs.utimesSync(target, eightDaysAgo, eightDaysAgo);
+  await sweep(f.root, { askMerged: none });
+  assert.equal(fs.existsSync(created.workspace), false, "QA workspace older than 7 days is removed");
+  assert.equal(fs.existsSync(recordFile), false, "stale workspace record is removed");
 });
 
 test("MONO-1180 a copy with a folder git cannot read stays whole", { skip: process.getuid?.() === 0 ? "running as root" : false }, async t => {

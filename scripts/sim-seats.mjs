@@ -14,12 +14,11 @@ import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { canonical, processStartEpoch } from './runtime.mjs';
-function screenCheckRequestFile(root, issue, attempt) {
-  return path.join(root, 'consumed', `${issue}-a${attempt}`, 'screen-check-request.json');
-}
-function screenDesignDigest(pinsFile) {
-  const snapshot = path.join(path.dirname(pinsFile), 'snapshot'), hash = crypto.createHash('sha256');
+function screenDesignDigest(root, issue) {
+  const snapshot = path.join(root, 'qa', issue, 'design-snapshot');
   const manifest = path.join(snapshot, 'design.json'), images = path.join(snapshot, 'design');
+  if (!fs.existsSync(manifest) && !fs.existsSync(images)) return null;
+  const hash = crypto.createHash('sha256');
   hash.update(fs.existsSync(manifest) ? fs.readFileSync(manifest) : 'no design.json').update('\0');
   for (const name of fs.existsSync(images) ? fs.readdirSync(images).sort() : [])
     hash.update(name).update('\0').update(fs.readFileSync(path.join(images, name))).update('\0');
@@ -106,7 +105,7 @@ export function grant(tickets, seats, fresh = () => true) {
 export function ticketKey(input) {
   const base = { product: input.product, kind: input.kind, continuation: input.continuation ?? 0 };
   if (input.kind === 'screen-check') return { ...base, issue: input.issue, attempt: input.attempt, head: input.head, collection: input.collection, design: input.design ?? null };
-  if (input.kind === 'qa-pass') return { ...base, issue: input.issue, head: input.head, scope: input.scope, expectations: input.expectations };
+  if (input.kind === 'qa-pass') return { ...base, issue: input.issue, head: input.head, scope: input.scope };
   if (input.kind === 'pinned') return { ...base, head: input.head, expectations: input.expectations, trial: input.trial ?? null };
   return { ...base, issue: input.issue ?? null, label: input.label ?? null, launch: input.launch };
 }
@@ -132,8 +131,8 @@ export function validateRequest(input) {
     need(typeof input.root === 'string' && path.isAbsolute(input.root), 'screen-check: absolute --root required');
   } else if (input.kind === 'qa-pass') {
     need(['task', 'project'].includes(input.scope), 'qa-pass: --scope task|project required');
-    need(typeof input.expectations === 'string' && input.expectations.trim(), 'qa-pass: --expectations <digest> required');
-    need(typeof input.root === 'string' && path.isAbsolute(input.root), 'qa-pass: absolute --root required');
+    need(input.expectations === undefined || (typeof input.expectations === 'string' && input.expectations.trim()), 'qa-pass: --expectations must be non-empty when passed');
+    need(input.root === undefined || (typeof input.root === 'string' && path.isAbsolute(input.root)), 'qa-pass: --root must be absolute when passed');
   } else {
     need(typeof input.expectations === 'string' && input.expectations.trim(), 'pinned: --expectations <digest> required');
     need(typeof input.repo === 'string' && path.isAbsolute(input.repo), 'pinned: absolute --repo required');
@@ -158,21 +157,15 @@ export function configRequest(file) {
   return { product, productName: typeof raw.projectName === 'string' && raw.projectName.trim() ? raw.projectName.trim() : product, seats: settings.effective.qa.seats };
 }
 
-// MONO-528: the digest of the attempt's approved design (the registered dispatch/KEY-aN/pins.json beside its snapshot),
-// the one the screen check result binds: a mockup refreshed on the same head is a new screen check.
-const approvedDesign = (root, issue, attempt) => screenDesignDigest(path.join(root, 'dispatch', `${issue}-a${attempt}`, 'pins.json'));
-// Freshness before a grant (U2, S6): only collectionId and head of the screen-check request, only tasks[KEY].head of
-// qa/state.json, the commit for a pinned version; a stand launch is always current.
+// The digest of the task's approved design snapshot (qa/<KEY>/design-snapshot/):
+// a mockup refreshed on the same head is a new screen check.
+const approvedDesign = (root, issue) => screenDesignDigest(root, issue);
+// Freshness before a grant: approved design snapshot for a screen check, commit existence for a pinned version;
+// qa-pass and stand releases are governed by session liveness and stop confirmation.
 export function staleReason(ticket) {
-  const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
   try {
     if (ticket.kind === 'screen-check') {
-      const request = read(screenCheckRequestFile(ticket.root, ticket.issue, ticket.key.attempt));
-      if (request?.collectionId !== ticket.key.collection) return 'screen-check request has another collectionId';
-      if (request?.head !== ticket.key.head) return 'screen-check request has another head';
-      if (ticket.key.design && approvedDesign(ticket.root, ticket.issue, ticket.key.attempt) !== ticket.key.design) return 'the approved design changed';
-    } else if (ticket.kind === 'qa-pass') {
-      if (read(path.join(ticket.root, 'qa/state.json'))?.tasks?.[ticket.issue]?.head !== ticket.key.head) return 'qa/state.json has another head for the task';
+      if (ticket.key.design && approvedDesign(ticket.root, ticket.issue) !== ticket.key.design) return 'the approved design changed';
     } else if (ticket.kind === 'pinned') {
       execFileSync('git', ['-C', ticket.repo, 'cat-file', '-e', `${ticket.key.head}^{commit}`], { stdio: 'ignore' });
     }
@@ -394,17 +387,33 @@ const view = ticket => ({ ...ticket, seat: HOLDING.has(ticket.status) });
 // before its verdict. A repeated event, before or after the pause, so maps to one ticket, and a check with a final
 // verdict is never filed again.
 const FINAL = new Set(['passed', 'failed']);
-// A screen-check key saved before MONO-528 has no `design`: the same event without it is that earlier key form.
+// A screen-check key saved before MONO-528 has no `design`, and a qa-pass key saved before MONO-1507 carried
+// `expectations`: normalize both forms so repeated deliveries map to the same ticket.
 const withoutDesign = key => { const { design, ...rest } = key; return rest; };
+const withoutExpectations = key => { const { expectations, ...rest } = key; return rest; };
 const legacyKey = key => key.kind === 'screen-check' && Object.hasOwn(key, 'design') ? withoutDesign(key) : null;
-// The current ticket of a key, else (screen check) a live or finished ticket saved under the earlier key form.
+const normalizeTicketKey = key => key?.kind === 'qa-pass' ? withoutExpectations(key) : key;
+// The current ticket of a key, else a live or finished ticket saved under an earlier key form.
 function ticketOfKey(state, key) {
   const base = ticketId(key), ticket = state.tickets[state.keys?.[base] ?? base];
   if (ticket) return ticket;
   const legacy = legacyKey(key);
-  if (!legacy) return undefined;
-  const old = state.tickets[state.keys?.[ticketId(legacy)] ?? ticketId(legacy)];
-  return old && !['cancelled', 'abandoned'].includes(old.status) ? old : undefined;
+  if (legacy) {
+    const old = state.tickets[state.keys?.[ticketId(legacy)] ?? ticketId(legacy)];
+    if (old && !['cancelled', 'abandoned'].includes(old.status)) return old;
+  }
+  if (key.kind === 'qa-pass') {
+    const target = canonical(key);
+    let found = null;
+    for (const candidate of Object.values(state.tickets)) {
+      if (candidate.key?.kind !== 'qa-pass' || !Object.hasOwn(candidate.key, 'expectations')) continue;
+      if (['cancelled', 'abandoned'].includes(candidate.status)) continue;
+      if (canonical(withoutExpectations(candidate.key)) !== target) continue;
+      if (!found || (candidate.seq ?? 0) > (found.seq ?? 0)) found = candidate;
+    }
+    return found ?? undefined;
+  }
+  return undefined;
 }
 export function nextContinuation(state, input) {
   const eventKey = ticketKey({ ...input, continuation: 0 });
@@ -412,7 +421,8 @@ export function nextContinuation(state, input) {
   const earlier = legacy && canonical({ ...legacy, continuation: null });
   let best = -1;
   for (const ticket of Object.values(state.tickets)) {
-    const form = ticket.key && canonical({ ...ticket.key, continuation: null });
+    const normalized = normalizeTicketKey(ticket.key);
+    const form = normalized && canonical({ ...normalized, continuation: null });
     if (form && (form === event || (earlier && !Object.hasOwn(ticket.key, 'design') && form === earlier))) best = Math.max(best, ticket.key.continuation ?? 0);
   }
   if (best < 0) return 0;
@@ -422,8 +432,8 @@ export function nextContinuation(state, input) {
 export function request(input, { dir = simSeatsDir(), now, session } = {}) {
   validateRequest(input);
   ensureDir(dir);
-  // A screen check is bound to the attempt's approved design (read before the transaction; it hashes the snapshot).
-  if (input.kind === 'screen-check' && input.design === undefined) input = { ...input, design: approvedDesign(input.root, input.issue, input.attempt) };
+  // A screen check is bound to the task's approved design snapshot (qa/<KEY>/design-snapshot/) when present.
+  if (input.kind === 'screen-check' && input.design === undefined) input = { ...input, design: approvedDesign(input.root, input.issue) };
   const recorded = session ?? findSession(input.session);
   return transact(dir, (state, { at, emit }) => {
     state.keys ??= {};

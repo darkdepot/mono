@@ -79,7 +79,7 @@ node "$pack/scripts/agent-launch.mjs" recorded --log "$log"
 
 - **Цель для QA**: в `target` обязательно добавь `issue` и `issueId`, например `{"project":"P-Q-23","projectId":"<UUID>","issue":"Q-1","issueId":"<UUID>"}` (`projectId: null` для задачи без проекта).
 - **Общая команда Linear**: перед работой проверь UUID проекта или задачи в `targets` (`products.json`). Для новой самостоятельной задачи в общей команде сначала попроси зарегистрировать UUID в `targets.standaloneIssueIds` вне чата ([install.md](install.md#register-products-outside-chats)), затем запускай исполнителя без повторного согласия.
-- **QA (`orchestrator/qa.mjs`)**: в `state-write` и ожиданиях копируй `workbench` из `product` и указывай `issue`, `issueId`, `projectId` (или `null`), `head`, `scope` и физический `evidenceRoot` (`<root>/qa/<issue>/<head>`). Основной путь — [отдельная сессия QA](#отдельная-сессия-qa); запасной в чате Claude — `qa.mjs launch-claude` с `--launch-id`. Комментарии Linear читай страницами с `offset: 0` и малым `limit` (например `5`).
+- **QA (`orchestrator/qa.mjs`)**: основной путь — [отдельная сессия QA](#отдельная-сессия-qa). Комментарии Linear читай страницами с `offset: 0` и малым `limit` (например `5`).
 
 ## Отдельная сессия QA
 
@@ -88,39 +88,11 @@ QA на Claude, GPT и Antigravity идёт отдельной видимой с
 Открывает сессия оркестратора:
 
 1. **Модель**. Узнай маршрут роли `qa` через `node "$pack/scripts/agent-launch.mjs" route --role qa --config "$config"` (при личном выборе передай `--personal-roles <json|файл>`) и найди модель в `list_agent_models`. Для latest-маршрута подставляй `defaultModelId` целевой программы из `list_agent_models`.
-2. **Если не открылась** (модели нет или `spawn_agent` отказал): скажи владельцу роль, модель и причину; в чате Claude можно запустить [помощником](qa-claude-launch.md). Модель сам не меняй.
-3. **Запуск**: `spawn_agent` (`relation: "child"`, `worktree: "shared"`, `name: "<суть задачи> · проверка"`, `target`, `model`, `effort`). Свою копию продукта QA создаст через `qa.mjs copy`. В `task`:
+2. **Если не открылась** (модели нет или `spawn_agent` отказал): скажи владельцу роль, модель и причину; модель сам не меняй.
+3. **Запуск**: `spawn_agent` (`relation: "child"`, `worktree: "shared"`, `name: "<суть задачи> · проверка"`, `target`, `model`, `effort`). Свою чистую копию продукта QA создаст через `qa.mjs copy`. Передай короткое задание:
    - первая строка: «Владелец просит: назови эту сессию «<суть задачи> · проверка» инструментом `rename_session`.»;
-   - прочитать целиком `<корень>/skills/qa/SKILL.md` и этот раздел, скрипты запускать только из `<корень>` (для Antigravity `packRoots.antigravity` из `workbench-install.mjs`);
-   - `root`, `config`, объект `workbench` (из вывода `workbench.mjs product` сессии оркестратора), ссылка на задачу, `issueId`, `projectId`, `head`, `base`, `pr`, `scope`, `mode`, риск, отчёт Ship или его отсутствие, при утверждённом макете — `<root>/qa/<KEY>/design-snapshot/design.json` рядом с `<root>/qa/<KEY>/design-snapshot/design/` (собранные командой `node '<корень>/scripts/orchestrator/qa.mjs' design-snapshot --root <root> --issue <KEY> --config <конфиг> --issue-file <файл задачи> --dump <папка дампа> --project-id <uuid проекта>`, для доводки без проекта — `--polish-of <KEY>`), список перепроверки (если идёт), для `mobile` id заявки `sim-seats.mjs hold`, тестовый адрес/аккаунт/пространство и строка «Никаких тестовых записей на боевом»;
-   - вернуть вердикт, ссылку на комментарий и результат `confirm-publication`.
-4. **Архив**: после ответа проверь `confirm-publication` и комментарий в Linear, затем убери сессию в архив по общему правилу выше (`archive_agent` с `stop: true`, не трогая сессии с прямым разговором владельца). Не опубликовано — напиши в ту же сессию через `message_agent`. Перепроверка новой сборки идёт новой сессией.
-
-Дальше работает сессия QA. Все команды Mono запускай из исходной папки сессии Workbench (`session` = `$CODEX_THREAD_ID` / `$CLAUDE_CODE_SESSION_ID` / `$ANTIGRAVITY_CONVERSATION_ID`):
-
-```sh
-cd "<папка Workbench>" && session="<id своей сессии>" && \
-node "<корень>/scripts/orchestrator/qa.mjs" <команда> \
-  --root "<root>" --issue <КЛЮЧ> --head <SHA> --scope <scope> <свои аргументы>
-```
-
-Команды по порядку:
-
-```text
-publish --session "$session" --part expected --file <ожидания.json>
-open --session "$session" --target "$target" --config <config> --family <claude|gpt|antigravity> [--model <модель> --effort <усилие>] [--personal-roles <json|файл>] --main-video <evidenceRoot>/<scope>-main.mp4
-copy --launch-id <launch.id> --source <checkout продукта>
-progress step --launch-id <launch.id> --pass <progress.pass> --item <id> --result <исход> --evidence <файл,файл>
-publish --launch-id <launch.id> --part report --file <отчёт.json>
-progress settle --launch-id <launch.id> --config <config> [--ship-report <файл>] # если pr уже указан в expected.json, --ship-report не нужен даже при qa.earlyStart: false
-publication-body --launch-id <launch.id> > <тело.md>
-confirm-publication --launch-id <launch.id> --comment-id <id> --body-file <файл> --attachment-id <id> --downloaded-file <файл>
-```
-
-1. Назови сессию, сверь переданные сессией оркестратора `root`, `config` и объект `workbench` (входные `workbench.mjs host`/`product` повторно не запускай) и прочитай задачу через `RetrieveEntities`.
-2. Подготовь ожидания (подставь переданный `workbench`, `issue`, `issueId`, `projectId`) и сохрани их.
-3. Возьми свои модель и усилие из `agent-launch.mjs recorded` и открой проход (для Antigravity без транскрипта передавай `--family antigravity`; для `no-behavior` — `--video-omission-reason`). При отказе по модели/усилию рецепт не запускай и верни отказ.
-4. Проведи рецепт по [qa-recipes.md](qa-recipes.md), переведи видео: `qa.mjs video --from <запись> --to <launch.mainVideo>`.
-5. Сохрани отчёт, закрой проход (`action: closed`), выведи `publication-body` в файл, опубликуй комментарий и видео в задаче Linear, прочитай обратно, скачай видео и подтверди (для `no-behavior` без `progress` и вложения).
-
-После остановки выполни `check-owner --launch-id <launch.id>` с аргументами `open` без видео: открытый проход продолжи через `progress start --launch-id <launch.id> --config <config>`; закрытый (`closedAt`) не перезаписывай — допиши недостающую публикацию и подтверди. `verify-claude` и `publication-claude-*` нужны только помощнику Claude.
+   - прочитать `<корень>/skills/qa/SKILL.md`, скрипты запускать из `<корень>` (для Antigravity — `packRoots.antigravity` из `workbench-install.mjs`);
+   - `root`, `config`, ссылка на задачу, `head`, `base`, `pr`, риск, режим (`ship` / `given-version` / `polish`), тестовый адрес/аккаунт/пространство и строка «Никаких тестовых записей на боевом»;
+   - при утверждённом макете — `<root>/qa/<KEY>/design-snapshot/design.json` рядом с `<root>/qa/<KEY>/design-snapshot/design/` (собранные командой `qa.mjs design-snapshot`), при перепроверке — ссылку на прошлый отчёт и прошлый `head`, для `mobile` — id заявки `sim-seats.mjs hold`;
+   - опубликовать понятный структурированный отчёт QA комментарием в задачу Linear с вердиктом (`passed` / `failed` / `unverified`), таблицей «критерий → статус → живое доказательство», классификацией багов (`blocking` / `successor`) и прикреплённым видео MP4 (кроме `no-behavior`; без сертификата и обратного скачивания), затем вернуть вердикт, проверенный `HEAD` и ссылку на комментарий.
+4. **После ответа**: для `risky` передай `{ verdict, head, report }` в поле `qa` запроса `deploy.mjs merge` и убери сессию QA в архив по общему правилу выше (`archive_agent` с `stop: true`, не трогая сессии с прямым разговором владельца). Если отчёт не опубликован — напиши в ту же сессию через `message_agent`. Перепроверка новой сборки идёт новой сессией.

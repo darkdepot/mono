@@ -88,8 +88,8 @@ for (const [profile, connectors] of profileCases) test(profile + ' maps plugin r
     if (id === 'handoff') assert.match(body, /добровольное второе мнение.*mono:review/);
     if (id === 'design') assert.doesNotMatch(body, /Выбранное средство дизайна/);
     if (id === 'qa') {
-      assert.match(body, /launch\.issue/);
-      assert.match(body, /launch\.id/);
+      assert.match(body, /skills\/qa\/SKILL\.md/);
+      assert.match(body, /qa\.mjs copy/);
       assert.match(body, /Никогда не проверяй запись на боевых данных/);
     }
     assert.doesNotMatch(source, /\{\{|mcp__claude_ai_Linear__/);
