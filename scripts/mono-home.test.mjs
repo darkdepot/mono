@@ -465,18 +465,16 @@ test('MONO-1284: unmounted disk prints one clear message without stack trace and
   assert.match(parsed.reason, /^Диск с папкой Mono недоступен:/u);
 });
 
-test('MONO-1302: qa.mjs progress step on unmounted disk prints monoHome message without stack and creates nothing', t => {
+test('MONO-1302: qa.mjs screen-accept on unmounted disk prints monoHome message without stack and creates nothing', t => {
   const home = makeHome(t);
   link(home, NEW, 'missing-disk');
   link(home, OLD, NEW);
   const env = { HOME: home, PATH: process.env.PATH, MONO_HOST: 'cli' };
   const root = path.join(home, NEW, 'orchestrator/demo');
-  const head = 'a'.repeat(40);
-  const evidence = path.join(root, 'qa/MONO-1302', head, 'proof.png');
   const step = spawnSync(process.execPath, [
-    'scripts/orchestrator/qa.mjs', 'progress', 'step',
-    '--root', root, '--issue', 'MONO-1302', '--head', head,
-    '--pass', '1', '--item', 'I1', '--result', 'passed', '--evidence', evidence,
+    'scripts/orchestrator/qa.mjs', 'screen-accept',
+    '--root', root, '--issue', 'MONO-1302', '--screen', 'Home', '--point', 'default/card',
+    '--description', 'minor', '--decision', 'accept', '--reason', 'ok',
   ], { env, encoding: 'utf8' });
   assert.notEqual(step.status, 0);
   assert.equal(step.stdout, '');

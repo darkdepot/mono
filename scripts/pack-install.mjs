@@ -16,8 +16,9 @@ import { isLiveRegisteredWorker, readRegistrySafe } from './legacy-workers.mjs';
 import { hostGroupState, hostRunsInProgress } from './host-verification.mjs';
 import { configFile, readConfigFile, readGateConfig, settingsFile, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
-import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
-import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
+import { requireQaPassed, testerMode } from './qa-gate.mjs';
+const QA_HEAD = /^[a-f0-9]{40}$/;
+const QA_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication, stripTestE2eProducts, countWorkbenchAgentFiles, archiveLegacyAgentFiles } from './workbench-install.mjs';
@@ -316,7 +317,7 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
     return null;
   });
   if (!record) return;
-  return withQaGateBasis(options.root, record.issue, record.qaAdmission?.state, (state, issues) => underSettings(() => {
+  return underSettings(() => {
     const config = readGateConfig(options.config), recipeSource = connected(config);
     if (recipeSource && testerMode(config, { root: options.root, issue: record.issue, head: record.head }) === 'gate') {
       const git = releaseGit(options.repo, options.env), checkout = fs.realpathSync(options.repo);
@@ -324,22 +325,13 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
         throw new Error(`запустите установщик из проверенной копии ${expected.tag} в --repo`);
       verifyTree(checkout, expected, 'git', settingsLock && fs.realpathSync(settingsLock));
       const admission = record.qaAdmission;
-      const source = hasShipEvidence(admission)
-        ? admission
-        : options.shipCertificate
-          ? { certificate: fs.readFileSync(options.shipCertificate, 'utf8') }
-          : null;
-      if (!source) throw new Error(`${record.issue}: нужен сертификат Ship или PR-отчёт Ship`);
-      const ship = normalizeShipBinding(source, {
-        issue: record.issue,
-        head: record.head,
-        ...(record.repo !== undefined ? { repo: record.repo } : {}),
-        ...(record.pr !== undefined ? { pr: record.pr } : {}),
+      requireQaPassed({
+        root: options.root, config, issue: record.issue, head: record.head,
+        ...(admission?.qa !== undefined ? { qa: admission.qa } : {}),
       });
-      requireQaPassed({ root: options.root, config, issue: record.issue, head: record.head, ship, state });
     }
-    return guardedAction(state);
-  }));
+    return guardedAction();
+  });
 }
 
 function installedEntries(place, env) {

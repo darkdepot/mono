@@ -30,9 +30,16 @@ import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub, agyWork
 import { registrations } from './workbench-products.mjs';
 import { restoreWorkbench, workbenchLocation } from './workbench-install.mjs';
 import { customProfileName } from './workbench-profiles.mjs';
-import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
-import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
-import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
+const QA_RECIPE_CONFIG = {
+  projectName: 'Fixture Product',
+  qa: {
+    mode: 'terminal', install: [], start: 'node --version',
+    ready: { command: 'pwd', identity: 'QA copy' },
+    data: { source: 'local-fixtures', description: 'scratch' },
+    forbiddenActions: ['No external writes'],
+  },
+};
+const writeQaFixtureInputs = () => ({ config: structuredClone(QA_RECIPE_CONFIG) });
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 let cli;
 let templateRoot;
@@ -117,7 +124,7 @@ const pulse=()=>{const f=path.join(root,'watcher.json'),tmpFile=f+'.'+process.pi
       fs.mkdirSync(path.join(repo, 'references'));
       fs.copyFileSync(new URL('../references/qa-recipes.md', import.meta.url), path.join(repo, 'references/qa-recipes.md'));
     } else if (qaPublication) {
-      fs.writeFileSync(path.join(repo, 'scripts/qa-publication.mjs'), '// Release marker\n');
+      fs.writeFileSync(path.join(repo, 'scripts/qa-marker.mjs'), '// Release marker\n');
     }
     snapshot('1.1.0');
     if (workbench) {
@@ -253,7 +260,7 @@ test('pack repo template disables background maintenance, clones without hardlin
   assert.equal(repoTemplates.has('1-0-0'), false);
   assert.deepEqual(fs.readdirSync(templateRoot).filter(name => name.startsWith('1-0-0-')), []);
   const recovered = fixture(t, { qaPublication: true });
-  assert.ok(fs.existsSync(path.join(recovered.repo, 'scripts/qa-publication.mjs')));
+  assert.ok(fs.existsSync(path.join(recovered.repo, 'scripts/qa-marker.mjs')));
 });
 
 test('processTable reports the current process uid and start identity', t => {
@@ -1008,45 +1015,25 @@ test('MONO-650 a release with the tester enabled stops before replacement when i
   assert.ok(!fs.existsSync(path.join(f.root, 'landing/install/v1.1.0.progress.json')));
 });
 
-async function releaseQa(t, { legacy = false } = {}) {
+async function releaseQa(t) {
   const f = fixture(t, { tagInstaller: true });
   const issue = 'TEST-650', merge = f.releases['v1.1.0'].sha;
-  const head = 'a'.repeat(40), base = f.releases['v1.0.0'].sha;
+  const head = 'a'.repeat(40);
   const config = path.join(f.tmp, '.agents/mono-workflow.config.json');
-  const pass = writeQaFixtureInputs({ root: f.root, issue, head, base, ...(legacy ? { kind: 'no-behavior' } : {}) });
-  atomicJson(config, { ...pass.config, deploy: { targets: [{ kind: 'pack' }] } });
-  const record = { issue, head, merge, targets: [{ recipe: { kind: 'pack' } }],
-    qaAdmission: { shipCertificate: pass.shipCertificate, state: read(path.join(f.root, 'qa/state.json')) } };
+  atomicJson(config, { ...QA_RECIPE_CONFIG, deploy: { targets: [{ kind: 'pack' }] } });
+  atomicJson(path.join(f.root, 'workers.json'), { [issue]: { issue, risk: 'risky' } });
+  const validQa = { verdict: 'passed', head, report: `https://linear.app/fixture/issue/${issue}#comment-1` };
+  const record = { issue, head, merge, targets: [{ recipe: { kind: 'pack' } }], qaAdmission: { qa: validQa } };
   const recordFile = path.join(f.root, 'landing/deploy', `${head}.json`);
   atomicJson(recordFile, record);
   const script = path.join(f.repo, 'scripts/pack-install.mjs');
   const { installPack: fromTag } = await import(pathToFileURL(script).href);
   const runRelease = (extra, host) => fromTag({ ...f.options, config, issue, ...extra }, { ...f.host, ...host });
-  let publication;
-  if (legacy) publishPassFile({ ...pass, part: 'report', value: fixtureReport(pass) });
-  else {
-    const opened = openQaPass({ ...pass, family: 'claude', model: 'fixture-model', effort: 'high', mainVideo: pass.mainVideo });
-    writeFixtureVideo(pass.mainVideo);
-    recordStep({ ...pass, pass: opened.progress.pass, item: pass.item.id, result: 'passed', evidence: [pass.mainVideo] });
-    publishPassFile({ ...pass, part: 'report', value: fixtureReport(pass, opened) });
-    assert.equal(settlePass(pass).action, 'closed');
-    const bodyFile = path.join(f.tmp, 'readback.md'), downloadedFile = path.join(f.tmp, 'download.mp4');
-    fs.writeFileSync(bodyFile, formatQaPublication({ ...pass, launchId: opened.launch.id }));
-    fs.copyFileSync(pass.mainVideo, downloadedFile);
-    publication = { ...pass, launchId: opened.launch.id, commentId: 'readback-comment', bodyFile, downloadedFile };
-  }
-  const videoBackup = !legacy && fs.readFileSync(pass.mainVideo);
-  return { ...f, pass, issue, config, record, recordFile, runRelease, publication,
-    snapshotFile: path.join(f.root, LEGACY_PUBLICATIONS),
+  return {
+    ...f, issue, head, config, record, recordFile, validQa, runRelease,
     installProgress: path.join(f.root, 'landing/install/v1.1.0.progress.json'),
-    confirm: () => {
-      if (videoBackup) fs.writeFileSync(pass.mainVideo, videoBackup);
-      return confirmQaPublication({ ...publication, attachmentId: 'readback-attachment' });
-    },
-    revoke: () => {
-      assert.throws(() => confirmQaPublication(publication), /attachment is missing/);
-      fs.rmSync(pass.mainVideo, { force: true });
-    },
+    confirm: () => atomicJson(recordFile, { ...read(recordFile), qaAdmission: { qa: validQa } }),
+    revoke: () => atomicJson(recordFile, { ...read(recordFile), qaAdmission: { qa: { ...validQa, verdict: 'failed' } } }),
     manual: (...extra) => {
       const run = spawnSync(process.execPath, [script, '--check-admission', '--root', f.root, '--repo', f.repo,
         '--tag', 'v1.1.0', '--config', config, '--issue', issue, ...extra], { env: f.env, encoding: 'utf8', timeout: 30_000 });
@@ -1064,23 +1051,25 @@ function stoppedBeforeReplacing(result, reason, versions = ['1.0.0', '1.0.0']) {
   assert.deepEqual(result.places.map(row => row.actual), versions);
 }
 
-test('MONO-650 manual and automatic installs read the current publication on every run, including no-op installs', async t => {
+test('MONO-650 manual and automatic installs check QA admission on every run and accept legacy certificates', async t => {
   const f = await releaseQa(t);
-  f.confirm();
   f.revoke();
-  stoppedBeforeReplacing(f.manual(), /не опубликовано/, ['1.0.0', '1.0.0']);
-  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/);
-  assert.ok(!fs.existsSync(f.installProgress) && !fs.existsSync(f.snapshotFile));
-  assert.deepEqual(read(f.recordFile), f.record);
+  stoppedBeforeReplacing(f.manual(), /проверка не пройдена/, ['1.0.0', '1.0.0']);
+  stoppedBeforeReplacing(await f.runRelease(), /проверка не пройдена/);
+  assert.ok(!fs.existsSync(f.installProgress));
   f.confirm();
   assert.equal(f.manual().outcome, 'admitted');
-  assert.ok(!fs.existsSync(f.installProgress) && !fs.existsSync(f.snapshotFile));
   const result = await f.runRelease();
   assert.equal(result.outcome, 'installed', JSON.stringify(result));
-  assert.ok(!fs.existsSync(f.snapshotFile), 'MONO-1090 never writes legacy QA snapshot');
-  f.revoke();
-  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.1.0', '1.1.0']);
-  assert.equal(read(f.installProgress).outcome, 'installed', 'a refused retry does not overwrite previous success');
+  // Legacy mono-qa certificate on disk without qaAdmission.qa still passes admission.
+  atomicJson(f.recordFile, { ...f.record, qaAdmission: {} });
+  stoppedBeforeReplacing(f.manual(), /передайте поле qa/, ['1.1.0', '1.1.0']);
+  const legacyDir = path.join(f.root, 'qa', f.issue, f.head);
+  fs.mkdirSync(legacyDir, { recursive: true });
+  atomicJson(path.join(legacyDir, 'task-report.json'), {
+    certificate: 'mono-qa certificate\n' + JSON.stringify({ scope: 'task', issue: f.issue, head: f.head, mode: 'ship', recipeSource: 'config', gateEligible: true, verdict: 'passed' }),
+  });
+  assert.equal(f.manual().outcome, 'admitted');
 });
 
 test('MONO-650 wave verification and replay require admission before closing or replacing places', async t => {
@@ -1090,25 +1079,20 @@ test('MONO-650 wave verification and replay require admission before closing or 
     atomicJson(archive, { evidence: args.evidence });
     return { code: 0 };
   } };
-  f.confirm();
   stoppedBeforeReplacing(await f.runRelease({ wave: true }, { ...host, verifyDrain: async () => {
     f.revoke(); return { code: 0 };
-  } }), /не опубликовано/);
+  } }), /проверка не пройдена/);
   assert.ok(!fs.existsSync(archive));
-  assert.equal(read(f.installProgress).phase, 'install');
-  assert.equal(read(f.installProgress).outcome, undefined);
   f.confirm();
   assert.equal((await f.runRelease({ wave: true }, host)).outcome, 'installed');
   assert.ok(fs.existsSync(archive));
   f.revoke();
   stoppedBeforeReplacing(await f.runRelease({ wave: true }, { ...host, closeDrain: () => assert.fail('replayed a closed wave without admission') }),
-    /не опубликовано/, ['1.1.0', '1.1.0']);
+    /проверка не пройдена/, ['1.1.0', '1.1.0']);
 });
 
-test('MONO-650 a partial installation rechecks publication before resuming', async t => {
+test('MONO-650 a partial installation rechecks QA admission before resuming', async t => {
   const f = await releaseQa(t);
-  f.confirm();
-  // Interrupt right after the first Claude profile updates, before the second profile is replaced.
   let interrupted = false;
   const first = await f.runRelease({
     onBeforeInspect: ({ place }) => {
@@ -1121,41 +1105,9 @@ test('MONO-650 a partial installation rechecks publication before resuming', asy
   assert.equal(first.outcome, 'waiting', JSON.stringify(first));
   assert.deepEqual(first.places.map(row => row.actual), ['1.1.0', '1.0.0']);
   f.revoke();
-  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.1.0', '1.0.0']);
-  assert.equal(read(f.installProgress).phase, 'install');
-  assert.equal(read(f.installProgress).outcome, undefined);
+  stoppedBeforeReplacing(await f.runRelease(), /проверка не пройдена/, ['1.1.0', '1.0.0']);
   f.confirm();
   assert.equal((await f.runRelease()).outcome, 'installed');
-});
-
-test('MONO-650 revoking publication waits for replacement under the QA and settings locks', async t => {
-  const f = await releaseQa(t);
-  f.confirm();
-  const revokeScript = path.join(f.tmp, 'revoke.mjs'), resultFile = path.join(f.tmp, 'revocation-result.json');
-  // The replacement probe must still notice the very start of a result
-  // write under its locks. The reader needs the later, closed file.
-  const written = resultFile + '.done';
-  const settingsLock = path.join(path.dirname(f.config), 'mono-workflow.settings.lock');
-  fs.writeFileSync(revokeScript, `import fs from 'node:fs';
-import { confirmQaPublication } from ${JSON.stringify(new URL('./qa-publication.mjs', import.meta.url).href)};
-fs.writeFileSync(${JSON.stringify(path.join(f.tmp, 'revocation-started'))}, '');
-try { confirmQaPublication(${JSON.stringify(f.publication)}); }
-catch (error) {
-  fs.writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify(error.message));
-  fs.writeFileSync(${JSON.stringify(written)}, '');
-}`);
-  f.fault({ revokeScript, settingsLock });
-  const installed = await f.runRelease();
-  assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
-  assert.deepEqual(read(path.join(f.tmp, 'replacement-observed.json')), { started: true, settled: false, settingsLocked: true });
-  await waitForFileState(written, file => fs.existsSync(file), {
-    timeoutMs: DEFAULT_CHILD_EMERGENCY_MS,
-    label: 'revocation result done marker',
-  });
-  assert.ok(fs.existsSync(written), 'revocation result was not fully written');
-  assert.match(read(resultFile), /attachment is missing/);
-  f.revoke();
-  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.1.0', '1.1.0']);
 });
 
 test('MONO-650 installs from the merged Deploy run after an unmerged run was superseded', async t => {
@@ -1165,15 +1117,9 @@ test('MONO-650 installs from the merged Deploy run after an unmerged run was sup
   atomicJson(file, superseded);
   fs.unlinkSync(f.recordFile);
   stoppedBeforeReplacing(await f.runRelease(), /найдено 0/);
-  const shipCert465 = f.record.qaAdmission.shipCertificate.replace(/PR: #1\b/, `PR: #${pr}`);
-  const expectedFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-expected.json');
-  const progressFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-progress.json');
-  const prog = read(progressFile);
-  atomicJson(expectedFile, { ...read(expectedFile), shipCertificate: shipCert465 });
-  atomicJson(progressFile, { ...prog, closedPr: pr, ...(prog.key ? { key: { ...prog.key, pr } } : {}) });
-  atomicJson(f.recordFile, { ...f.record, pr, qaAdmission: { ...f.record.qaAdmission, shipCertificate: shipCert465 } });
+  atomicJson(f.recordFile, { ...f.record, pr });
   f.revoke();
-  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/);
+  stoppedBeforeReplacing(await f.runRelease(), /проверка не пройдена/);
   f.confirm();
   const result = await f.runRelease();
   assert.equal(result.outcome, 'installed', JSON.stringify(result));
@@ -1183,7 +1129,6 @@ test('MONO-650 installs from the merged Deploy run after an unmerged run was sup
 
 test('MONO-650 release lookup binds the unique deploy run to the last first-parent VERSION change', async t => {
   const f = await releaseQa(t);
-  f.confirm();
   stoppedBeforeReplacing(await f.run({ config: f.config, issue: f.issue }), /из проверенной копии/);
   fs.unlinkSync(f.recordFile);
   stoppedBeforeReplacing(await f.runRelease(), /найдено 0/);
@@ -1198,7 +1143,6 @@ test('MONO-650 release lookup binds the unique deploy run to the last first-pare
   stoppedBeforeReplacing(await f.runRelease(), /не является последним изменением VERSION/);
   atomicJson(f.recordFile, f.record);
 
-  // The old merge stays an ancestor and wrote the very same version string.
   fs.writeFileSync(path.join(f.repo, 'VERSION'), '1.0.0\n');
   f.git('commit', '-qam', 'revert release version');
   fs.writeFileSync(path.join(f.repo, 'VERSION'), '1.1.0\n');
@@ -1209,7 +1153,6 @@ test('MONO-650 release lookup binds the unique deploy run to the last first-pare
 
 test('MONO-650 verified tag checkout can also hold the tracked product settings', async t => {
   const f = await releaseQa(t);
-  f.confirm();
   const config = path.join(f.repo, '.agents/mono-workflow.config.json');
   atomicJson(config, read(f.config));
   f.git('add', '.agents/mono-workflow.config.json');
@@ -1221,13 +1164,13 @@ test('MONO-650 verified tag checkout can also hold the tracked product settings'
   stoppedBeforeReplacing(f.manual('--config', config), /qa-gate\.mjs: content differs/, ['1.0.0', '1.0.0']);
 });
 
-test('MONO-650 retry recovers a dead installer settings lock and rechecks publication', async t => {
+test('MONO-650 retry recovers a dead installer settings lock and rechecks QA admission', async t => {
   const f = await releaseQa(t);
   const lock = path.join(path.dirname(f.config), 'mono-workflow.settings.lock');
   atomicJson(lock, { packInstall: true, pid: 1_900_000_000, processGroup: 1_900_000_000,
     procStart: 'Mon Jan  1 00:00:00 2024', lockId: 'interrupted-installer' });
   f.revoke();
-  stoppedBeforeReplacing(f.manual(), /не опубликовано/, ['1.0.0', '1.0.0']);
+  stoppedBeforeReplacing(f.manual(), /проверка не пройдена/, ['1.0.0', '1.0.0']);
   assert.ok(!fs.existsSync(lock));
   f.confirm();
   assert.equal(f.manual().outcome, 'admitted');
@@ -1255,9 +1198,8 @@ test('MONO-650 pack installs without a release key when beforeMerge is off, and 
   assert.ok(result.places.every(place => place.actual === '1.0.0'));
 });
 
-test('MONO-650 recovery of an interrupted rollback remains available after publication is withdrawn', async t => {
+test('MONO-650 recovery of an interrupted rollback remains available after QA admission is revoked', async t => {
   const f = await releaseQa(t);
-  f.confirm();
   assert.equal((await f.runRelease()).outcome, 'installed');
   f.revoke();
   const { outcome, ...progress } = read(f.installProgress);
@@ -1265,7 +1207,7 @@ test('MONO-650 recovery of an interrupted rollback remains available after publi
   const result = await f.runRelease({ issue: undefined });
   assert.equal(result.outcome, 'rolled-back', JSON.stringify(result));
   assert.ok(result.places.every(place => place.actual === '1.0.0'));
-  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/);
+  stoppedBeforeReplacing(await f.runRelease(), /проверка не пройдена/);
 });
 
 test('MONO-650 mixed upgrade and downgrade still requires admission before any replacement', async t => {
@@ -1274,7 +1216,7 @@ test('MONO-650 mixed upgrade and downgrade still requires admission before any r
   addClaudeProfile(f, f.profiles[0], 'v1.2.0');
   f.git('checkout', '--detach', 'v1.1.0');
   f.revoke();
-  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.2.0', '1.0.0']);
+  stoppedBeforeReplacing(await f.runRelease(), /проверка не пройдена/, ['1.2.0', '1.0.0']);
 });
 
 test('review regression: older-tag extensions survive newer records and absent historical places stop', async t => {
@@ -5824,94 +5766,17 @@ test('MONO-1122: symlinked settings.json never shadows regular target file in ei
   }
 });
 
-test('MONO-1132 pack-install QA admission accepts matching Ship binding without legacy certificate and rejects foreign repo/PR', async t => {
+test('MONO-1507 pack-install --check-admission accepts valid qaAdmission.qa and rejects foreign head or report', async t => {
   const f = await releaseQa(t);
-  f.confirm();
-  const expectedFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-expected.json');
-  const progressFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-progress.json');
-  const prog = read(progressFile);
-  atomicJson(progressFile, { ...prog, closedPr: 42, ...(prog.key ? { key: { ...prog.key, pr: 42 } } : {}) });
-  const savedExpected = read(expectedFile);
-  delete savedExpected.shipCertificate;
-  const goodShip = { issue: f.record.issue, head: f.record.head, pr: 42, repo: 'acme/app' };
-  savedExpected.ship = goodShip;
-  atomicJson(expectedFile, savedExpected);
-  const baseRecord = {
-    ...f.record,
-    repo: 'acme/app',
-    pr: 42,
-    qaAdmission: { ship: goodShip, state: f.record.qaAdmission.state },
-  };
-  // Foreign repo in qaAdmission is rejected by --check-admission.
-  atomicJson(f.recordFile, { ...baseRecord, qaAdmission: { ship: { ...goodShip, repo: 'other/repo' }, state: f.record.qaAdmission.state } });
-  const badRepo = f.manual();
-  assert.equal(badRepo.outcome, 'stopped');
-  assert.match(badRepo.reason, /repository mismatch/);
-  // Foreign PR in qaAdmission is rejected by --check-admission.
-  atomicJson(f.recordFile, { ...baseRecord, qaAdmission: { ship: { ...goodShip, pr: 99 }, state: f.record.qaAdmission.state } });
-  const badPr = f.manual();
-  assert.equal(badPr.outcome, 'stopped');
-  assert.match(badPr.reason, /PR number mismatch/);
-  // Foreign PR inside saved task-expected.json is rejected even when qaAdmission matches record.
-  atomicJson(expectedFile, { ...savedExpected, ship: { ...goodShip, pr: 99 } });
-  atomicJson(f.recordFile, baseRecord);
-  const badSavedPr = f.manual();
-  assert.equal(badSavedPr.outcome, 'stopped');
-  assert.match(badSavedPr.reason, /PR number mismatch/);
-  // Foreign repo inside saved task-expected.json is rejected even when qaAdmission matches record.
-  atomicJson(expectedFile, { ...savedExpected, ship: { ...goodShip, repo: 'other/repo' } });
-  const badSavedRepo = f.manual();
-  assert.equal(badSavedRepo.outcome, 'stopped');
-  assert.match(badSavedRepo.reason, /repository mismatch/);
-  // Matching binding passes admission and full install.
-  atomicJson(expectedFile, savedExpected);
   assert.equal(f.manual().outcome, 'admitted');
-  const result = await f.runRelease();
-  assert.equal(result.outcome, 'installed', JSON.stringify(result));
-});
-
-test('MONO-1132 round 2: pack-install --check-admission accepts mixed-case/.git/URL repo and rejects foreign PR URL', async t => {
-  const f = await releaseQa(t);
-  f.confirm();
-  const expectedFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-expected.json');
-  const progressFile = path.join(f.root, 'qa', f.record.issue, f.record.head, 'task-progress.json');
-  const prog = read(progressFile);
-  atomicJson(progressFile, { ...prog, closedPr: 42, ...(prog.key ? { key: { ...prog.key, pr: 42 } } : {}) });
-  const baseExpected = read(expectedFile);
-  delete baseExpected.shipCertificate;
-  const record = { ...f.record, repo: 'ACME/App', pr: 42 };
-
-  // 1. Mixed-case repo, .git suffix, GitHub repo URL, and PR URL are admitted.
-  atomicJson(expectedFile, { ...baseExpected, ship: { issue: record.issue, head: record.head, pr: '#42', repo: 'https://github.com/acme/app.git' } });
-  atomicJson(f.recordFile, { ...record, qaAdmission: { ship: { issue: record.issue, head: record.head, pr: 42, repo: 'acme/app' }, state: f.record.qaAdmission.state } });
-  assert.equal(f.manual().outcome, 'admitted');
-
-  // 2. 0.80.0 shipCertificate with lowercase PR URL and PR URL in ship.pr both pass against mixed-case record.repo.
-  const legacyCert = `mono-ship green certificate\nShip: green\nIssue(s): ${record.issue}\nHead SHA: ${record.head}\nPR: https://github.com/acme/app/pull/42`;
-  atomicJson(expectedFile, { ...baseExpected, shipCertificate: legacyCert });
-  atomicJson(f.recordFile, { ...record, qaAdmission: { shipCertificate: legacyCert, state: f.record.qaAdmission.state } });
-  assert.equal(f.manual().outcome, 'admitted');
-
-  atomicJson(expectedFile, { ...baseExpected, ship: { issue: record.issue, head: record.head, pr: 'https://github.com/acme/app/pull/42' } });
-  atomicJson(f.recordFile, { ...record, qaAdmission: { ship: { issue: record.issue, head: record.head, pr: 'https://github.com/Acme/App/pull/42' }, state: f.record.qaAdmission.state } });
-  assert.equal(f.manual().outcome, 'admitted');
-
-  // 3. Foreign repo or foreign PR specified as PR URL is rejected.
-  atomicJson(f.recordFile, { ...record, qaAdmission: { ship: { issue: record.issue, head: record.head, pr: 'https://github.com/other/app/pull/42' }, state: f.record.qaAdmission.state } });
-  const badUrlRepo = f.manual();
-  assert.equal(badUrlRepo.outcome, 'stopped');
-  assert.match(badUrlRepo.reason, /repository mismatch/);
-
-  atomicJson(f.recordFile, { ...record, qaAdmission: { ship: { issue: record.issue, head: record.head, pr: 'https://github.com/acme/app/pull/99' }, state: f.record.qaAdmission.state } });
-  const badUrlPr = f.manual();
-  assert.equal(badUrlPr.outcome, 'stopped');
-  assert.match(badUrlPr.reason, /PR number mismatch/);
-
-  atomicJson(expectedFile, { ...baseExpected, ship: { issue: record.issue, head: record.head, pr: 'https://github.com/other/app/pull/42' } });
-  atomicJson(f.recordFile, { ...record, qaAdmission: { ship: { issue: record.issue, head: record.head, pr: 42, repo: 'acme/app' }, state: f.record.qaAdmission.state } });
-  const badSavedUrlRepo = f.manual();
-  assert.equal(badSavedUrlRepo.outcome, 'stopped');
-  assert.match(badSavedUrlRepo.reason, /repository mismatch/);
+  atomicJson(f.recordFile, { ...f.record, qaAdmission: { qa: { ...f.validQa, head: 'f'.repeat(40) } } });
+  const badHead = f.manual();
+  assert.equal(badHead.outcome, 'stopped');
+  assert.match(badHead.reason, /другому коммиту/);
+  atomicJson(f.recordFile, { ...f.record, qaAdmission: { qa: { ...f.validQa, report: 'https://linear.app/fixture/issue/OTHER-1#comment-1' } } });
+  const badReport = f.manual();
+  assert.equal(badReport.outcome, 'stopped');
+  assert.match(badReport.reason, /ссылка на отчёт QA в Linear/);
 });
 
 test('MONO-1121: verifyInstallQuiescence checks multiple roots and skips inactive mono-bench-* roots', t => {

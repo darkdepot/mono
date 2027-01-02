@@ -9,7 +9,6 @@ import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { checkWorkbenchRole, currentRoute, isPluginRole, PLUGIN_ROLES, selectWorkbenchRole } from './workbench-roles.mjs';
 import { home, installerRoot, hostKind, wbName, workbenchSession, processBudget, diagnostic, readTrustedCache, writeTrustedCache, claudeSessionEnv } from './workbench-host.mjs';
 import { need, replay, timeline, createParentTimeline, verifyParentCheckedDirs } from './workbench-log.mjs';
-import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 import { checkLinearTarget, issueKey, sameIssueNumber, uuid } from './workbench-linear.mjs';
 import { isCurrentReleasePack, verifyWorkPair } from './workbench-install.mjs';
 import { agentsDir, antigravityProfile, CODEX_PROFILE, NOT_INSTALLED, readyProfiles, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
@@ -380,74 +379,6 @@ function assignment({ bundle, state }) {
   };
 }
 
-const ignoredProjectRow = row => (Array.isArray(row.labels) && row.labels.includes('Этап')) ||
-  ['canceled', 'duplicate'].includes(row.statusType);
-
-function verifyState(ctx, state) {
-  need(sameBinding(state.workbench, assignment(ctx).workbench), 'другое состояние QA');
-  need(Object.keys(state.tasks ?? {}).length, 'нет задач QA');
-  const members = new Set();
-  for (const [projectId, project] of Object.entries(state.projects ?? {})) {
-    need(project.issues?.length, 'пустой проект QA');
-    for (const row of project.issues) {
-      const { issue, issueId } = row;
-      const task = state.tasks?.[issue];
-      need(!members.has(issue) && (!task || task.project === projectId && (!issueId || issueId === task.issueId)),
-        'другое назначение проекта QA');
-      if (task && !ignoredProjectRow(row)) {
-        need((/^[a-f0-9]{40}$/.test(row.head) && task.head === row.head) ||
-          (row.mergedAt == null && row.head == null && task.head == null),
-          'не совпадает коммит участника проекта QA');
-      }
-      members.add(issue);
-      checkLinearTarget(ctx.bundle.binding, { issue, issueId: task?.issueId ?? issueId, projectId }, 'orchestrator');
-    }
-  }
-  for (const [issue, task] of Object.entries(state.tasks)) {
-    if (task.project === null) checkLinearTarget(ctx.bundle.binding, { issue, issueId: task.issueId, projectId: null }, 'orchestrator');
-    else need(members.has(issue), 'нет задачи в составе проекта QA');
-  }
-}
-
-function checkExpected(ctx, args, expected, target) {
-  const current = assignment(ctx), scope = args.scope ?? 'task';
-  need(sameBinding(expected.workbench, current.workbench) && args.root === current.root &&
-    expected.issue === args.issue && expected.head === args.head && expected.scope === scope &&
-    currentName(expected.evidenceRoot) === qaPassFolder(current.root, args.issue, args.head) &&
-    (scope !== 'project' || expected.project && expected.project === expected.projectId),
-    'ожидания QA принадлежат другой задаче, сборке или продукту');
-  const { issue, issueId, projectId } = expected;
-  need(issueId && (projectId === null || projectId) && (!target || target.issue === issue && target.issueId === issueId && target.projectId === projectId),
-    'другая цель ожиданий QA');
-  checkLinearTarget(ctx.bundle.binding, { issue, issueId, projectId }, 'orchestrator');
-  if (scope !== 'project') return;
-  const state = json(path.join(current.root, 'qa/state.json'));
-  const task = state.tasks?.[issue], members = state.projects?.[projectId]?.issues;
-  need(sameBinding(state.workbench, current.workbench) && task?.project === projectId &&
-    task.issueId === issueId && task.head === args.head && Array.isArray(members) && Array.isArray(expected.build),
-    'сверьте состояние проекта QA перед публикацией ожиданий');
-  const build = new Map(), seen = new Set();
-  for (const row of members) {
-    need(Array.isArray(row.labels) && typeof row.statusType === 'string', 'нет статуса участника сборки QA');
-    need(!seen.has(row.issue), 'другая задача в составе сборки QA');
-    seen.add(row.issue);
-    if (ignoredProjectRow(row)) continue;
-    const member = state.tasks[row.issue];
-    need(/^[a-f0-9]{40}$/.test(row.head) &&
-      (!member || member.project === projectId && (!row.issueId || row.issueId === member.issueId)),
-      'другая задача в составе сборки QA');
-    need(!member || member.head === row.head, 'не совпадает коммит участника сборки QA');
-    checkLinearTarget(ctx.bundle.binding, { issue: row.issue, issueId: member?.issueId ?? row.issueId, projectId }, 'orchestrator');
-    build.set(row.issue, row.head);
-  }
-  for (const [key, member] of Object.entries(state.tasks ?? {})) {
-    if (member?.project === projectId) need(seen.has(key), 'нет задачи в составе проекта QA');
-  }
-  need(build.get(issue) === args.head && expected.build.length === build.size &&
-    expected.build.every(row => build.has(row.issue) && build.get(row.issue) === row.head && build.delete(row.issue)),
-    'не совпадает состав сборки проекта QA');
-}
-
 function checkIssueContext(binding, issue, issueId, context) {
   const scope = context && typeof context === 'object' && !Array.isArray(context) ? context : null;
   if (!scope || !sameIssueNumber(scope.issueKey, issue)) return 'снимок не совпадает с задачей ' + issue;
@@ -530,47 +461,7 @@ export function checkWorkbenchState(args, role = 'QA', command, budget) {
       return { ...current, productRoot: binding.productRoot };
     }
     if (role === 'QA') {
-      need(!['launch-gpt', 'publish-gpt'].includes(command),
-        'в Workbench используйте open или launch-claude с проверенным поручением');
-      // MONO-1216: `open` and `check-owner` belong to a QA session of its own, under the target check of `launch-claude`.
-      const opening = ['open', 'check-owner', 'launch-claude'].includes(command);
-      if (ctx.client === 'antigravity' && ['launch-claude', 'verify-claude', 'publication-claude-begin',
-          'publication-claude-active', 'publication-claude-end'].includes(command)) {
-        need(false, 'в Antigravity Workbench недоступны проверки помощника QA Claude');
-      }
-      if (opening || (command === 'publish' && args.part === 'expected')) {
-        return expected => {
-          try {
-            const value = opening ? expected : (expected ?? json(args.file));
-            const target = opening && args.target ? JSON.parse(args.target) : undefined;
-            checkExpected(ctx, args, value, target);
-            return value;
-          } catch (error) {
-            throw diagnostic('QA', new Error(error.message +
-              '. Перечитайте задачу через RetrieveEntities и заново опубликуйте ожидания QA'), current.product);
-          }
-        };
-      }
-      if (command?.startsWith('progress ') || (command === 'publish' && args.part === 'report') ||
-          ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
-            'publication-claude-end', 'confirm-publication'].includes(command)) {
-        const launch = readQaLaunch({ ...args, scope: args.scope ?? 'task', launchId: args['launch-id'] });
-        const ownSession = !launch.agent && !launch.workbench;
-        need(ownSession || launch.workbench?.session === ctx.session &&
-          (launch.agent === ctx.bundle.roles.qa.name || launch.agent === 'mono:qa' || wbName(launch.agent)),
-          'нет текущего поручения QA. Используйте open или launch-claude');
-        return launch.id;
-      }
-      if (command === 'state-write') {
-        const state = json(args.file);
-        verifyState(ctx, state);
-        return () => {
-          try {
-            verifyState(ctx, state);
-            return state;
-          } catch (error) { throw diagnostic('QA', error, current.product); }
-        };
-      }
+      // QA commands validate root/config/repo/issue above and report/taskChange below.
     }
     const worker = role === 'spawn' ? args : role === 'resume' ? command : null;
     if (worker) need(worker.issue === args.issue && sameSettingsFile(worker.config, current.config) && worker.pins?.file &&

@@ -10,7 +10,6 @@ import { atomicJson, ensureNoIndexMarker, findMonoStateRoot, isMain, isOwnedCano
 import { checkBusy, measureTree, readBusySnapshot } from './cleanup.mjs';
 import { currentName } from './mono-home.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
-import { qaPassFolder, readQaLaunch } from './qa-publication.mjs';
 
 const SELF_PATH = fileURLToPath(import.meta.url);
 const KEY_RE = /^[A-Z][A-Z0-9]*-\d+$/, HEAD_RE = /^[a-f0-9]{40}$/, COPY_NAME_RE = /^[a-z0-9-]+$/;
@@ -23,6 +22,7 @@ const oneLine = error => String(error?.message ?? error).replace(/\s+/g, ' ').tr
 const safeLstat = target => { try { return fs.lstatSync(target, { throwIfNoEntry: false }); } catch { return null; } };
 const safeUnlink = file => { try { fs.unlinkSync(file); return null; } catch (e) { return e?.code === 'ENOENT' ? null : oneLine(e); } };
 const qaStateRoot = realRoot => findMonoStateRoot(realRoot) ?? realRoot;
+const qaPassFolder = (root, issue, head) => path.join(path.resolve(root), 'qa', issue, head);
 
 export function hostGit(cwd, args, temp) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
@@ -37,7 +37,9 @@ export function hostGit(cwd, args, temp) {
 }
 
 export function makeQaCopy({ repo, copy, expected, temp, version }) {
-  const { head, base, mode } = expected, target = version ?? head, shipMerge = version === undefined && mode === 'ship';
+  const { head, base, mode } = expected;
+  const target = version ?? head;
+  const shipMerge = version === undefined && mode === 'ship' && HEAD_RE.test(base ?? '');
   if (version !== undefined) {
     need(HEAD_RE.test(version), 'version must be a full 40-char commit SHA');
     if (mode === 'given-version') hostGit(repo, ['merge-base', '--is-ancestor', version, head], temp);
@@ -51,9 +53,10 @@ export function makeQaCopy({ repo, copy, expected, temp, version }) {
     if (shipMerge) git('merge', '--no-edit', '--', head);
     const checkedHead = git('rev-parse', 'HEAD');
     if (version !== undefined) need(checkedHead === version, 'QA copy HEAD differs from requested version');
-    else { git('merge-base', '--is-ancestor', base, checkedHead); git('merge-base', '--is-ancestor', head, checkedHead); }
+    else if (shipMerge) { git('merge-base', '--is-ancestor', base, checkedHead); git('merge-base', '--is-ancestor', head, checkedHead); }
+    else need(checkedHead === head, 'QA copy HEAD differs from requested head');
     need(git('remote', '-v') === '', 'QA copy has a remote');
-    if (version !== undefined || mode === 'given-version') {
+    if (version !== undefined || !shipMerge) {
       const history = (...args) => git('rev-list', ...args).split('\n').sort();
       need(isDeepStrictEqual(history('--all', '--reflog'), history(target)), 'QA copy contains history beyond the allowed version');
     }
@@ -66,11 +69,10 @@ export function workspaceRecordFile(root, issue, head, launchId) {
   return path.join(qaPassFolder(root, issue, head), `workspace-${launchId}.json`);
 }
 
-// Only a folder Mono names itself can be deleted: <KEY>-XXXXXX in the container or the launch-gpt temporary folder.
+// Only a folder Mono names itself can be deleted: <KEY>-XXXXXX in the container.
 function foreignReason(target, realRoot, issue) {
   const name = path.basename(target), container = resolvedLocation(path.join(qaStateRoot(realRoot), 'qa-copies.noindex'));
-  const ours = path.dirname(target) === container ? name.startsWith(`${issue}-`) && /^[A-Za-z0-9]{6}$/.test(name.slice(issue.length + 1))
-    : /^mono-qa-gpt-[A-Za-z0-9]{6}(\.noindex)?$/.test(name);
+  const ours = path.dirname(target) === container && name.startsWith(`${issue}-`) && /^[A-Za-z0-9]{6}$/.test(name.slice(issue.length + 1));
   return ours && !isSameOrAncestorPath(target, realRoot) ? null : 'path is not a QA workspace created by Mono';
 }
 
@@ -90,24 +92,21 @@ function validateRecord(file, { realRoot, issue, head, scope, launchId }) {
   return resolvedLocation(target) === target ? { status: 'ok', path: target, data } : { status: 'invalid', path: target, reason: 'non-canonical workspace path' };
 }
 
-export function recordQaWorkspace({ root, issue, head, scope, launchId, workspace }) {
+export function recordQaWorkspace({ root, issue, head, scope = 'task', launchId, workspace }) {
   need(SCOPES.includes(scope) && typeof workspace === 'string' && path.isAbsolute(workspace) && isOwnedCanonicalDir(workspace), 'QA workspace: owned canonical directory required');
   const realRoot = fs.realpathSync(root), bad = foreignReason(workspace, realRoot, issue);
   need(!bad, `QA workspace: ${bad}`);
   const file = workspaceRecordFile(realRoot, issue, head, launchId);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   atomicJson(file, { path: workspace, issue, head, scope, launchId });
   return file;
 }
 
-export function ensureQaWorkspace({ root, issue, head, scope, launchId }) {
-  need(SCOPES.includes(scope), 'QA workspace: scope must be task or project');
+export function ensureQaWorkspace({ root, issue, head, scope = 'task', launchId = randomUUID() }) {
+  need(SCOPES.includes(scope) && KEY_RE.test(issue ?? '') && HEAD_RE.test(head ?? ''), 'QA workspace: valid scope, issue and head required');
+  fs.mkdirSync(path.resolve(root), { recursive: true });
   const realRoot = fs.realpathSync(root), file = workspaceRecordFile(realRoot, issue, head, launchId);
-  // Under the lock that settle and confirm-publication take, so a pass cannot end between this check and the record.
   return withTaskMutex(realRoot, issue, () => {
-    const dir = path.dirname(file), progress = path.join(dir, `${scope}-progress.json`);
-    readQaLaunch({ root: realRoot, issue, head, scope, launchId });
-    need(!safeLstat(path.join(dir, `${scope}-publication.json`)) && !(safeLstat(progress) && JSON.parse(fs.readFileSync(progress, 'utf8')).closedAt),
-      'QA workspace: this pass is already closed');
     const existing = validateRecord(file, { realRoot, issue, head, scope, launchId });
     if (existing.status === 'invalid') throw new Error(`QA workspace: ${existing.reason}`);
     if (existing.status === 'ok') {
@@ -126,36 +125,58 @@ export function ensureQaWorkspace({ root, issue, head, scope, launchId }) {
   });
 }
 
-export function createQaCopy({ root, issue, head, scope = 'task', launchId, repo, name = 'copy', version }) {
-  need(SCOPES.includes(scope) && typeof name === 'string' && COPY_NAME_RE.test(name), 'QA copy: valid scope and --name [a-z0-9-]+ required');
+export function createQaCopy({ root, issue, head, base, mode, scope = 'task', launchId, repo, name = 'copy', version }) {
+  need(SCOPES.includes(scope) && KEY_RE.test(issue ?? '') && HEAD_RE.test(head ?? ''), 'QA copy: valid issue, head and scope required');
+  need(typeof name === 'string' && COPY_NAME_RE.test(name), 'QA copy: valid --name [a-z0-9-]+ required');
   need(typeof repo === 'string' && repo.length > 0 && fs.statSync(repo, { throwIfNoEntry: false })?.isDirectory(), 'QA copy: --source must be a directory');
+  fs.mkdirSync(path.resolve(root), { recursive: true });
   const realRoot = fs.realpathSync(root), realRepo = fs.realpathSync(repo);
-  const launch = readQaLaunch({ root: realRoot, issue, head, scope, launchId });
-  const dir = qaPassFolder(realRoot, issue, head), expectedFile = path.join(dir, `${scope}-expected.json`), expStat = safeLstat(expectedFile);
-  need(expStat && !expStat.isSymbolicLink() && expStat.isFile(), `QA copy: missing ${scope}-expected.json`);
-  const expected = JSON.parse(fs.readFileSync(expectedFile, 'utf8')), mode = expected?.mode ?? 'ship', base = expected?.base;
-  need(MODES.includes(mode) && HEAD_RE.test(base ?? '') && (expected.head === undefined || expected.head === head), 'QA copy: invalid expected.json');
-  need(mode === (launch.mode ?? 'ship'), 'QA copy: expectations changed their mode after this launch; open a new pass');
+  const runId = launchId ?? randomUUID();
+  need(RUN_ID_RE.test(runId), 'QA copy: valid --launch-id UUID required');
+  const dir = qaPassFolder(realRoot, issue, head);
+  let effectiveMode = mode, effectiveBase = base;
+  if (effectiveMode === undefined && effectiveBase === undefined) {
+    const legacyExpected = path.join(dir, `${scope}-expected.json`);
+    if (fs.existsSync(legacyExpected)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(legacyExpected, 'utf8'));
+        if (MODES.includes(parsed?.mode)) effectiveMode = parsed.mode;
+        if (HEAD_RE.test(parsed?.base ?? '')) effectiveBase = parsed.base;
+      } catch {}
+    }
+  }
+  if (effectiveMode === undefined) effectiveMode = HEAD_RE.test(effectiveBase ?? '') ? 'ship' : 'given-version';
+  need(MODES.includes(effectiveMode), 'QA copy: --mode must be ship, given-version or main-final');
+  if (effectiveMode === 'ship' && version === undefined) {
+    need(HEAD_RE.test(effectiveBase ?? ''), 'QA copy: --base full 40-char SHA required for ship mode');
+  }
+  if (effectiveBase !== undefined) need(HEAD_RE.test(effectiveBase), 'QA copy: --base must be a full 40-char SHA');
   if (version !== undefined) {
     need(HEAD_RE.test(version), 'QA copy: --version must be a full 40-char SHA');
-    if (mode === 'given-version') hostGit(realRepo, ['merge-base', '--is-ancestor', version, head]);
+    if (effectiveMode === 'given-version') hostGit(realRepo, ['merge-base', '--is-ancestor', version, head]);
   }
-  const workspace = ensureQaWorkspace({ root: realRoot, issue, head, scope, launchId }), copy = path.join(workspace, name);
-  const evidence = path.join(dir, `copy-${launchId}-${name}.json`);
+  const workspace = ensureQaWorkspace({ root: realRoot, issue, head, scope, launchId: runId });
+  const copy = path.join(workspace, name);
+  const evidence = path.join(dir, `copy-${runId}-${name}.json`);
   const free = () => need(!safeLstat(copy), `QA copy: ${name} already exists`);
   free();
-  // Built under a hidden name and renamed last, so an interrupted copy never takes the name; its leftovers go with the workspace.
   const partial = path.join(workspace, `.${name}-${randomUUID()}`);
-  const checkedHead = makeQaCopy({ repo: realRepo, copy: partial, expected: { head, base, mode }, version });
+  const checkedHead = makeQaCopy({ repo: realRepo, copy: partial, expected: { head, base: effectiveBase, mode: effectiveMode }, version });
   try {
     withTaskMutex(realRoot, issue, () => {
       free();
-      atomicJson(evidence, { launchId, issue, head, scope, name, mode, base, ...(version !== undefined ? { version } : {}),
-        checkedHead, remotes: [], history: { ok: true, isolated: version !== undefined || mode === 'given-version', target: version ?? head } });
+      fs.mkdirSync(dir, { recursive: true });
+      atomicJson(evidence, {
+        launchId: runId, issue, head, scope, name, mode: effectiveMode,
+        ...(effectiveBase ? { base: effectiveBase } : {}),
+        ...(version !== undefined ? { version } : {}),
+        checkedHead, remotes: [],
+        history: { ok: true, isolated: version !== undefined || effectiveMode !== 'ship', target: version ?? head },
+      });
       fs.renameSync(partial, copy);
     });
   } catch (error) { try { fs.rmSync(partial, { recursive: true, force: true }); } catch {} throw error; }
-  return { workspace, copy, checkedHead, evidence };
+  return { workspace, copy, checkedHead, evidence, launchId: runId };
 }
 
 export function cleanQaWorkspace({ root, issue, head, scope, launchId, busy } = {}) {
@@ -190,8 +211,6 @@ export function cleanQaWorkspace({ root, issue, head, scope, launchId, busy } = 
   } catch (error) { return keep(`error: ${oneLine(error)}`); }
 }
 
-// Over are the launch the caller has just closed and every launch the current <scope>-launch.json no longer names.
-// The current launch is read here, at removal time, so a late cleanup never takes the workspace of a newer launch.
 export function finishedWorkspaceIds({ root, issue, head, scope, launchId }) {
   const dir = qaPassFolder(fs.realpathSync(root), issue, head);
   const read = name => { try { return JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { return null; } };

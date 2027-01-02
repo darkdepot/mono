@@ -12,7 +12,7 @@ import { hasShipEvidence, normalizeShipBinding, shipBinding } from './ship-certi
 import { RULES_UNAVAILABLE_NO_CHECKS_REASON, checkMatchesRequired, readShipSnapshot, isReviewBot, isBotCheck, latestChecksForHead, requiredShipCheckSpecs } from './pr-checks.mjs';
 import { commentId, isShipReply, urgentRemark } from './pr-publications.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { RISK_LEVELS, parseRisk, stricterRisk, recordedRisk, recordIssueRisk, requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, QA_PUBLICATION_PENDING_LINE, qaPublicationFields, qaPublicationPending, testerMode, withQaGateBasis } from './qa-gate.mjs';
+import { RISK_LEVELS, parseRisk, stricterRisk, recordedRisk, recordIssueRisk, requireQaPassed, validateQaClaim, readLegacyQaReport, qaRecipeSource, qaRecipeDigest, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
 import { CONFIG_FILES, configName, productId, packDefaults, readBaseConfig, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { collectReleaseIssues, readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.mjs';
 import { enqueueIssueMerged, enqueueReleaseUpdate } from './linear-sync.mjs';
@@ -61,12 +61,7 @@ const save = (file, value) => {
   atomicJson(file, data); need(canonical(readJson(file)) === canonical(data), 'state read-back failed');
 };
 const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate.json');
-export { QA_PUBLICATION_PENDING_LINE };
-// MONO-520 (U7): the four QA lists of the merged build reach the outcome; only the passed gate.json of that head counts.
-// MONO-529 (review 3): an ungated merge (not-connected) brings the lists of the tester pass that ran to a verdict on
-// that head (passed or failed, or none saved); a pass still open brings none.
-// MONO-529 (review 3, P1 7): per scope (`tester.scopes`) a finished task or project pass brings its rows even while the
-// other scope waits or has none saved; the lists hold only rows of finished scopes.
+// Reads the QA gate outcome for the merged build (supports both thin gate.json with report and legacy gate.json with lists).
 function qaOutcome(root, run) {
   let gate = null; try { gate = JSON.parse(fs.readFileSync(gateFile(root, run.issue, run.head), 'utf8')); } catch {}
   const scopes = gate?.tester?.scopes, finished = scopes ? Object.values(scopes).some(scope => scope?.finished === true && scope.state !== 'none') : false;
@@ -84,13 +79,14 @@ function qaOutcome(root, run) {
   const qaMismatchReason = shipQaRecorded
     ? `QA проверял коммит Ship ${run.shipHead}; влитый коммит ${run.head} не проверен QA`
     : `влитый коммит ${run.head} (после Ship ${run.shipHead}) не проверен QA`;
-  if ((gate?.state === 'passed' || ungated) && gate.issue === run.issue && gate.head === run.head && gate.lists) {
+  if ((gate?.state === 'passed' || ungated) && gate.issue === run.issue && gate.head === run.head && (gate.lists || gate.report || gate.state === 'passed')) {
     const unverifiedMerged = descendantAfterShip && gate.state !== 'passed' && gate.tester?.state !== 'passed';
-    return { qa: { state: gate.state, lists: gate.lists,
+    return { qa: { state: gate.state,
+      ...(gate.report ? { report: gate.report } : {}),
+      ...(gate.lists ? { lists: gate.lists } : {}),
       ...(ungated ? { tester: gate.tester.state, ...(scopes ? { scopes: Object.fromEntries(Object.entries(scopes).map(([name, scope]) => [name, scope.state])) } : {}) } : {}),
       ...(unverifiedMerged ? { unverifiedHead: run.head, shipHead: run.shipHead, ...(shipQaRecorded ? { shipQaRecorded: true } : {}), note: qaMismatchReason } : {}),
       ...(gate.projectOpen ? { projectOpen: gate.projectOpen } : {}),
-      // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
       ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } };
   }
   if (descendantAfterShip && (shipQaRecorded || gate)) {
@@ -480,12 +476,10 @@ export async function runDeploy(command, request, clock = {}) {
     }
     let logged = run && phase(run);
     const persist = () => { logged = write(run, logged); };
-    // MONO-529 (review 4): repaying an owed state advance accepts the recorded merge after a later change of the deploy block.
-    const repaying = command === 'merge' && run?.merge && run.qaRevision === null;
     const headMatchesRun = run && (command === 'merge'
       ? (run.head === runHead && (!shipHead || !run.shipHead || run.shipHead === shipHead))
       : (run.head === request.head || (run.shipHead === request.head && Boolean(run.merge))));
-    if (run) need(run.repo === request.repo && run.issue === request.issue && headMatchesRun && (repaying || canonical(run.config) === canonical(deploy)), 'run/config identity changed');
+    if (run) need(run.repo === request.repo && run.issue === request.issue && headMatchesRun && canonical(run.config) === canonical(deploy), 'run/config identity changed');
     if (run && !(command === 'merge' && run.supersededBy && !run.merge) &&
         (request.certificate !== undefined || request.pr !== undefined || request.prReport !== undefined)) {
       const bindingHead = run.shipHead && request.head === run.head &&
@@ -600,24 +594,8 @@ export async function runDeploy(command, request, clock = {}) {
       return stricterRisk(request.risk, runRisk, gateRisk(), recRisk);
     };
     const tester = () => { try { return testerMode(config, { root: request.root, issue: request.issue, head: runHead, risk: effectiveRisk(), release: requestRelease() }); } catch { return 'gate'; } };
-    // MONO-529 (review 4): only a connected product with the merge gate on owes a state advance; merge and closeout agree.
     const qaSource = () => { try { return qaRecipeSource(config); } catch { return null; } };
     const gated = () => Boolean(qaSource()) && tester() === 'gate';
-    const withQaBasis = (basis, action) => withQaGateBasis(request.root, request.issue, basis, action);
-    const underQaMutex = (gate, action) => {
-      refreshQa();
-      if (!qaRecipeSource(config)) return underSettings(() => gate(undefined) ?? action());
-      let entered = false;
-      const locked = () => withQaBasis(undefined, snapshot => {
-        entered = true; return underSettings(() => gate(snapshot) ?? action());
-      });
-      if (gated()) return locked();
-      // An optional tester also uses these locks when available. An unwritable
-      // QA folder never holds an ungated product.
-      try { return locked(); }
-      catch (error) { if (entered || error.code === 'QA_MUTEX_BUSY') throw error; return underSettings(() => gate(undefined) ?? action()); }
-    };
-    // MONO-529 (review 4): an ungated record is read again at outcome, so a pass finished after the merge reaches it.
     const resolveDeployShip = ({ preferAdmission = true, expectedPr } = {}) => {
       const targetRun = run;
       const admission = preferAdmission ? targetRun?.qaAdmission : null;
@@ -632,16 +610,6 @@ export async function runDeploy(command, request, clock = {}) {
         ...(expectedPr !== undefined ? { pr: expectedPr } : targetRun?.pr !== undefined ? { pr: targetRun.pr } : {}),
       });
     };
-    const refreshUngated = () => { try {
-      const prev = gateOf();
-      if (prev?.state !== 'not-connected' || !qaSource()) return;
-      const ship = resolveDeployShip();
-      if (!ship) return;
-      const seen = ungatedTester({ root: request.root, config, issue: request.issue, head: runHead, ship, state: prev.tester?.basis });
-      // Only a report read to a verdict is new; a host state that names no task here adds nothing.
-      if (Object.values(seen.tester.scopes ?? {}).some(scope => scope?.finished === true && scope.state !== 'none'))
-        save(gateFile(request.root, request.issue, runHead), keepConfirmedGate(prev, { issue: prev.issue, head: prev.head, state: prev.state, reason: prev.reason, ...seen, at: now() }));
-    } catch { /* an unwritable qa/ never stops the closeout */ } };
     const rollbackFile = target => path.join(request.root, 'landing/rollback', `${target.key}.json`);
     const rollback = target => fs.existsSync(rollbackFile(target)) ? readJson(rollbackFile(target)) : null;
     const archive = target => { const file = rollbackFile(target), value = readJson(file);
@@ -729,7 +697,6 @@ export async function runDeploy(command, request, clock = {}) {
           && row.merge !== cur.merge);
         if (matches.length !== 1) return null;
         const next = matches[0];
-        if (next.qaRevision === null && gated()) return null;
         if (!follows(cur.merge, next.merge)) return null;
         seen.add(next.head);
         chainHeads.push(next.head);
@@ -787,23 +754,13 @@ export async function runDeploy(command, request, clock = {}) {
       // A head superseded before it merged (MONO-529) that comes back as the PR head starts a fresh run.
       if (run?.supersededBy && !run.merge) run = null;
       if (run) need(run.pr === binding.pr, 'run belongs to another PR');
-      // MONO-529 (review 3, P1 1): only a confirmed merge advances qa/state.json (its row gets GitHub's merge time), on every
-      // path: a lost merge answer or a failed write is repaired by the next merge call. A merge that owes it (qaRevision
-      // null) holds every gated merge on this root; with the gate on it is not reported and its run does not close.
-      const recordQaMerge = merged => {
-        if (run.qaRevision === undefined && gated()) run.qaRevision = null;
-        persist(); // Without the gate the advance is tried on every call and never owed.
-        if (run.qaRevision === null || (run.qaRevision === undefined && (qaSource() || fs.existsSync(path.join(request.root, 'qa/state.json'))))) try { run.qaRevision = advanceHostState(request.root, { issue: request.issue, head: runHead, at: merged.merged_at }); persist(); }
-        catch (error) { if (gated()) throw new Error(`deploy: merge confirmed, qa/state.json not advanced (${error.message}); repeat merge`); }
-      };
-      // GitHub's merge fact, then the state advance; right after `gh pr merge` this runs under the same state mutex.
       let mergeConfirmed = false;
       const confirmMerge = () => {
         if (mergeConfirmed) return;
         const merged = gh(`repos/${request.repo}/pulls/${binding.pr}`);
         need(merged.merged && merged.head.sha === runHead && SHA.test(merged.merge_commit_sha) && Number.isFinite(stamp(merged.merged_at)), 'merge not confirmed');
         run.merge = merged.merge_commit_sha; run.mergedAt = stamp(merged.merged_at);
-        recordQaMerge(merged);
+        persist();
         mergeConfirmed = true;
       };
       // MONO-532 (R9): a merge without the tester carries its line (по запросу, ещё не настроен, не подключён) to the closeout.
@@ -865,9 +822,6 @@ export async function runDeploy(command, request, clock = {}) {
           run.autoClosed = true;
           persist();
         }
-        const mergeGate = gateOf();
-        const mergePending = mergeGate?.state === 'passed'
-          ? qaPublicationPending({ root: request.root, issue: request.issue, head: runHead, state: run.qaAdmission?.state }) : [];
         return { state: run.landing && run.landing.code !== 0 && !corrected ? 'waiting-validation' : 'merged', head: run.head,
           ...(run.shipHead ? { shipHead: run.shipHead } : {}),
           merge: run.merge, landing: run.landing,
@@ -875,12 +829,9 @@ export async function runDeploy(command, request, clock = {}) {
           ...(corrected ? { correctedBy: { issue: corrected.issue, head: corrected.head, pr: corrected.pr, merge: corrected.merge } } : {}),
           targets: run.targets.map(target => target.index),
           ...(testerLine ? { tester: testerLine } : {}),
-          ...qaPublicationFields(mergePending),
           ...(run.shipHead ? qaOutcome(request.root, run) : {}),
           ...(run.size ? { size: run.size, sizeLine: run.sizeLine ?? formatSizeLine(run.size) } : {}) };
       };
-      // Repaying that debt skips the QA read, rollback and repair checks, never the landing work.
-      if (run?.merge && run.qaRevision === null && pr.merged) return finish();
       let fileError;
       try { files = pages(`repos/${request.repo}/pulls/${binding.pr}/files`); }
       catch (error) { fileError = error.message; }
@@ -893,64 +844,56 @@ export async function runDeploy(command, request, clock = {}) {
       }
       if (request.afk && !pr.merged && files.some(file => /(^|\/)migrations\//.test(file.filename) &&
         (typeof file.patch !== 'string' || !file.patch.trim() || file.patch.split('\n').some(line => /^\+[^+]/.test(line) && /\b(drop|rename|truncate)\b/i.test(line))))) return { state: 'waiting-morning', outcome: null, reason: 'destructive migration' };
-      // MONO-520 (U7): QA runs before the repair binding and before any run record, so a refusal leaves
-      // neither an open run nor a bound repair; its four lists go to qa/<KEY>/<head>/gate.json either way.
-      const qaRefusal = (snapshot, merged = false) => {
-        // A merge whose qa/state.json advance is still owed (open or closed run) leaves every snapshot stale.
-        const owed = !pr.merged && gated()
-          && filesIn(path.dirname(runFile)).map(file => readJson(file)).find(row => row.head !== runHead && row.merge && row.qaRevision === null);
-        if (owed) return { state: 'blocked', outcome: null, qa: 'waiting', reason: `QA: merge of ${owed.issue} (${owed.head}) is not recorded in qa/state.json; repeat its deploy merge`,
-          lines: ['Не вливаю: прошлое вливание не записано в состояние тестировщика.'] };
-        const mergeShip = resolveDeployShip({ preferAdmission: false, expectedPr: binding.pr });
+      const qaRefusal = (merged = false) => {
         const risk = effectiveRisk();
         let qa;
-        try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: runHead,
-          ...(risk ? { risk } : {}), ...(requestRelease() ? { release: true } : {}),
-          ...(mergeShip ? { ship: mergeShip } : {}),
-          ...(snapshot ? { state: snapshot } : {}) }); }
-        catch (error) { if (!error.qa) throw error; qa = error.qa; }
-        testerLine = qa.state === 'not-connected' ? qa.reason : null;
-        // The latest check replaces an earlier gate.json of this head, so a stale pass never reaches the outcome.
-        const file = gateFile(request.root, request.issue, runHead);
-        // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, so the
-        // polish input can tell «merged without the tester» from a missing record.
-        const preserveGateRelease = !merged && request.packRelease === true && gateOf()?.release === true && !priorNonReleaseRisky();
-        const value = () => ({ issue: request.issue, head: runHead, ...(risk && !requestRelease() ? { risk } : {}), ...(requestRelease() || preserveGateRelease ? { release: true } : {}), state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
-          ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}),
-          ...(qa.projectOpen ? { projectOpen: qa.projectOpen } : {}), ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}),
-          ...(qa.tester ? { tester: qa.tester } : {}), at: now() });
-        // MONO-529 (review 4): on a merged PR the rows already recorded stay; before the merge the latest check replaces.
-        const record = () => {
-          const prev = merged ? gateOf() : null;
-          if (prev !== undefined) {
-            const kept = merged ? keepConfirmedGate(prev, value()) : value();
-            save(file, kept);
-            // The confirmed gate stays the answer even when the recorded risk is gone by closeout.
-            if (merged && kept.state === 'passed') testerLine = null;
-          }
-        };
-        let seen = null;
-        if (qa.state === 'not-connected' && qaRecipeSource(config)) {
-          try { seen = ungatedTester({ root: request.root, config, issue: request.issue, head: runHead, ...(mergeShip ? { ship: mergeShip } : {}), state: snapshot }); }
-          catch { /* the polish input then asks for it */ }
+        try {
+          qa = requireQaPassed({
+            root: request.root, config, issue: request.issue, head: runHead,
+            ...(risk ? { risk } : {}),
+            ...(requestRelease() ? { release: true } : {}),
+            ...(request.qa !== undefined ? { qa: request.qa } : {}),
+          });
+        } catch (error) {
+          if (!error.qa) throw error;
+          qa = error.qa;
         }
-        // MONO-1135: unattended, a failure recorded on this head holds any task, and stays recorded, until a pass on it is
-        // green; risk changed since does not lift it, only the owner's `qa.enabled: false` does. A fresh failure replaces it below.
+        testerLine = qa.state === 'not-connected' ? qa.reason : null;
+        const file = gateFile(request.root, request.issue, runHead);
+        const preserveGateRelease = !merged && request.packRelease === true && gateOf()?.release === true && !priorNonReleaseRisky();
         const prior = request.afk && !merged && config?.qa?.enabled !== false ? gateOf() : null;
-        if (prior?.state === 'failed' && !['passed', 'failed'].includes(qa.state) && seen?.tester?.state !== 'passed') return { state: 'blocked', outcome: null, qa: 'failed',
-          reason: prior.reason, lists: prior.lists ?? undefined, lines: ['Не вливаю: тестировщик держит задачу.'] };
-        if (qa.state === 'not-connected') {
-          // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, with the
-          // lists of a tester pass that did run on this head (an optional pass still feeds the polish task); an
-          // unwritable qa/ never stops the merge.
-          // MONO-529 (review 3): the decision (merged without the tester, `state`) and the outcome of the tester pass
-          // (`tester`) are kept apart. Finished (a complete polish source): a passed pass, or none saved for a scope
-          // (`expectations`). A failed one reaches the closeout with its lists but is not finished: a red task verdict
-          // stops the read before an open project pass. A pass open or an unclosed/unauthenticated report is not finished.
-          if (seen) { qa = { ...qa, ...seen }; try { record(); } catch { /* an unwritable qa/ never stops the merge */ } }
-        } else if (qa.lists || fs.existsSync(file) || risk) record();
-        if (!['passed', 'not-connected'].includes(qa.state)) return { state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists,
-          lines: [`Не вливаю: ${qa.state === 'waiting' ? 'нет итога тестировщика на этой сборке' : 'тестировщик держит задачу'}.`] };
+        if (prior?.state === 'failed' && !['passed', 'failed'].includes(qa.state)) {
+          const passedClaim = request.qa !== undefined && validateQaClaim(request.qa, { issue: request.issue, head: runHead }).ok;
+          const passedLegacy = !request.qa && readLegacyQaReport(request.root, request.issue, runHead, 'task')?.state === 'passed';
+          if (!passedClaim && !passedLegacy) {
+            return { state: 'blocked', outcome: null, qa: 'failed', reason: prior.reason, lines: ['Не вливаю: тестировщик держит задачу.'] };
+          }
+        }
+        if (qa.state === 'passed' || qa.state === 'failed' || qa.state === 'waiting' || (risk && fs.existsSync(file))) {
+          const prev = merged ? gateOf() : null;
+          if (prev !== undefined && !(merged && prev?.state === 'passed' && qa.state !== 'passed')) {
+            try {
+              save(file, {
+                issue: request.issue,
+                head: runHead,
+                ...(risk && !requestRelease() ? { risk } : {}),
+                ...(requestRelease() || preserveGateRelease ? { release: true } : {}),
+                state: qa.state,
+                reason: qa.reason,
+                ...(qa.report ? { report: qa.report } : {}),
+                ...(prev?.lists ? { lists: prev.lists } : {}),
+                at: now(),
+              });
+            } catch { /* unwritable qa/ never blocks ungated merges */ }
+          }
+          if (merged && prev?.state === 'passed') testerLine = null;
+        }
+        if (!['passed', 'not-connected'].includes(qa.state)) {
+          return {
+            state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason,
+            lines: [`Не вливаю: ${qa.state === 'waiting' ? 'нет итога тестировщика на этой сборке' : 'тестировщик держит задачу'}.`],
+          };
+        }
         return null;
       };
       const elevateRunRisk = () => {
@@ -990,7 +933,7 @@ export async function runDeploy(command, request, clock = {}) {
         // A record Deploy wrote before a merge it never confirmed (gh refused, the PR merged elsewhere) is provisional.
         // An ungated record (not-connected) is read again on every call: a tester pass run on request later on this head
         // still brings its lists (Greptile, MONO-529). An unreadable gate.json on an already-merged PR stays untouched.
-        if (recorded !== undefined && (!run?.merge || recorded?.state !== 'passed')) qaRefusal(undefined, true);
+        if (recorded !== undefined && (!run?.merge || recorded?.state !== 'passed')) qaRefusal(true);
       }
       // MONO-529 (finding 6): a run of an earlier head of this PR that never merged (gh refused it, or the host stopped
       // before) is superseded by the current head of the same PR instead of blocking it.
@@ -1038,12 +981,12 @@ export async function runDeploy(command, request, clock = {}) {
       const mergedRisk = pr.merged ? (() => { try { return effectiveRisk(); } catch { return run?.risk ?? request.risk ?? null; } })() : effectiveRisk();
       if (mergedRisk && run.risk !== mergedRisk) run.risk = mergedRisk;
       delete run.prValidationCheck;
-      const keepQaAdmission = snapshot => {
+      const keepQaAdmission = () => {
         const ship = resolveDeployShip({ preferAdmission: false, expectedPr: binding.pr });
         run.qaAdmission = {
-          ship,
+          ...(request.qa !== undefined ? { qa: request.qa } : {}),
+          ...(ship ? { ship } : {}),
           ...(request.certificate !== undefined ? { shipCertificate: request.certificate } : {}),
-          state: qaGateBasis(request.root, request.issue, snapshot),
         };
       };
       for (const file of filesIn(path.join(request.root, 'landing/rollback')))
@@ -1172,19 +1115,12 @@ export async function runDeploy(command, request, clock = {}) {
             prValidationGreen = latestChecks.every(checkSuccess);
           }
         }
-        // MONO-529 (finding 6): QA is read again right before the merge; a pass started or settled on this SHA since the
-        // first check holds it, and gate.json keeps the lists of this last check. The task mutexes of every task the gate
-        // may consult (this task and its project's tasks) are held from that check through `gh pr merge`, so no host
-        // step starts or settles a pass in between.
         let lateGated = false, lateDigest = null;
-        const late = underQaMutex(snapshot => {
+        const late = underSettings(() => {
           lateGated = gated(); lateDigest = recipeDigest();
-          const refusal = qaRefusal(snapshot);
-          if (!refusal && lateGated) keepQaAdmission(snapshot);
-          return refusal;
-        }, () => {
-          // MONO-532: the settings lock holds since the QA check; a change made without it (an edit by hand) still stops
-          // the merge: the tester decision and the recipe fingerprint must be the checked ones.
+          const refusal = qaRefusal();
+          if (refusal) return refusal;
+          if (lateGated) keepQaAdmission();
           refreshQa();
           need(gated() === lateGated && recipeDigest() === lateDigest, 'the tester settings changed since the QA check; repeat deploy merge');
           if (request.afk) {
@@ -1257,50 +1193,34 @@ export async function runDeploy(command, request, clock = {}) {
       } : {};
       if (command === 'outcome') {
         if (run.autoClosed && !awaitingNone) { delete run.autoClosed; persist(); }
-        refreshUngated();
       }
       if (run.outcome?.qa && run.outcome.qa.state === 'passed') {
-        const pending = command === 'outcome' ? qaPublicationPending({ root: request.root, issue: run.issue, head: runHead, state: run.qaAdmission?.state }) : [];
-        return { state: 'closed', ...run.outcome, ...qaPublicationFields(pending), ...hint };
+        return { state: 'closed', ...run.outcome, ...hint };
       }
-      // An ungated or unverified outcome is never taken from the cache: a pass finished later brings its lists, one started later none.
       const { qa: _cached, ...rest } = run.outcome ?? {};
       const freshQa = qaOutcome(request.root, run);
-      const pending = command === 'outcome' && freshQa.qa?.state === 'passed'
-        ? qaPublicationPending({ root: request.root, issue: run.issue, head: runHead, state: run.qaAdmission?.state }) : [];
-      return { state: 'closed', ...rest, ...(run.shipHead ? { head: run.head, shipHead: run.shipHead } : {}), ...freshQa, ...qaPublicationFields(pending), ...hint };
+      return { state: 'closed', ...rest, ...(run.shipHead ? { head: run.head, shipHead: run.shipHead } : {}), ...freshQa, ...hint };
     }
     const directLandingGreen = !config.landing?.validation || (run.landing?.code === 0 && run.landing.sha === run.merge);
     const corrected = config.landing?.validation ? verifiedCorrectiveLanding(run) : null;
     if (config.landing?.validation && !directLandingGreen && !corrected && ['local', 'prove', 'return', 'outcome'].includes(command))
       return { state: 'waiting-validation', outcome: null, open: true, reason: 'green landing-guard check on merge commit not recorded; resume merge', landing: run.landing ?? null };
     const deploySha = corrected?.sha ?? run.merge;
-    // Retain the merge's QA basis when available. Older runs consult current
-    // host state and have to pass the same gate before any new release write.
-    const admitRelease = state => {
+    const admitRelease = () => {
       if (!gated()) return null;
-      let ship;
-      try { ship = resolveDeployShip(); }
-      catch (error) {
-        const qa = { state: 'failed', reason: `QA: ${error.message}` };
-        throw Object.assign(new Error(`QA: failed: ${error.message}`), { qa });
-      }
       const risk = effectiveRisk();
-      return requireQaPassed({ root: request.root, config, issue: run.issue, head: run.head,
+      const qaClaim = run.qaAdmission?.qa ?? request.qa;
+      return requireQaPassed({
+        root: request.root, config, issue: run.issue, head: run.head,
         ...(risk ? { risk } : {}), ...(requestRelease() ? { release: true } : {}),
-        ...(ship ? { ship } : {}), state });
+        ...(qaClaim !== undefined ? { qa: qaClaim } : {}),
+      });
     };
-    const withReleaseAdmission = writeIntent => {
-      if (!gated() && underSettings(() => {
-        if (gated()) return false;
-        writeIntent(); return true;
-      })) return;
-      return withQaBasis(run.qaAdmission?.state, snapshot => underSettings(() => {
-        admitRelease(snapshot);
-        return writeIntent();
-      }));
-    };
-    const qaBlocked = ({ qa }) => ({ state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists });
+    const withReleaseAdmission = writeIntent => underSettings(() => {
+      admitRelease();
+      return writeIntent();
+    });
+    const qaBlocked = ({ qa }) => ({ state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason });
     const actionFailure = error => error.qa ? qaBlocked(error) : stopped(error.message, target);
     if (['prove', 'local', 'check', 'rollback', 'return'].includes(command)) need(target, 'affected target index required');
     if (['local', 'prove', 'return'].includes(command)) {
@@ -1850,8 +1770,6 @@ export async function runDeploy(command, request, clock = {}) {
       } catch (error) { return actionFailure(error); }
     }
     if (command === 'outcome') {
-      need(run.qaRevision !== null || !gated(), 'merge not recorded in qa/state.json; repeat merge');
-      refreshUngated();
       if (run.stop) return stopped(run.stop.reason, run.targets.find(t => t.key === run.stop.target), run.stop.browser, run.stop.lines ?? null);
       const packOpForAdmit = request.packResult?.operationId
         ? readOperationById(request.root, request.packResult.operationId)
@@ -1859,7 +1777,7 @@ export async function runDeploy(command, request, clock = {}) {
       const packOpClosedRollback = Boolean(packOpForAdmit && packOpForAdmit.open === false && packOpForAdmit.outcome === 'rolled-back');
       const backfilledDescendant = Boolean(run.alreadyMerged && run.shipHead && run.shipHead !== run.head);
       if (!backfilledDescendant && !run.targets.some(t => t.rolledBack || (t.recipe.kind === 'pack' && (request.packResult?.outcome === 'rolled-back' || packOpClosedRollback)))) {
-        try { underSettings(() => admitRelease(run.qaAdmission?.state)); }
+        try { underSettings(() => admitRelease()); }
         catch (error) { if (error.qa) return qaBlocked(error); throw error; }
       }
       const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
@@ -2018,9 +1936,7 @@ export async function runDeploy(command, request, clock = {}) {
         ...qaOutcome(request.root, run) };
       delete run.autoClosed; delete run.noneCheckRecorded;
       run.closedAt = now(); run.outcome = result; persist();
-      const pending = result.qa?.state === 'passed'
-        ? qaPublicationPending({ root: request.root, issue: run.issue, head: runHead, state: run.qaAdmission?.state }) : [];
-      return { state: 'closed', ...result, ...qaPublicationFields(pending) };
+      return { state: 'closed', ...result };
     }
   });
   // Merge waits ≤4 min for the main check outside deploy.lock unless waitLanding: false (e.g. non-blocking auto-merge).

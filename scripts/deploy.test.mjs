@@ -11,11 +11,6 @@ import { runDeploy, performIntent, afterShip } from './deploy.mjs';
 import { affected, validateDeployConfig, ciVerificationTargetRefusal } from './deploy-config.mjs';
 import { composeBody, collectRemarks, requestRemark } from './ship-pr.mjs';
 import { digest, readJson, sha256File, withLock } from './runtime.mjs';
-import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
-import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo, writeVideoTools } from './fixtures/qa-publication.mjs';
-import { prepareQa } from './orchestrator/qa.mjs';
-import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
-import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
 import { packDefaults } from './settings.mjs';
 import { evaluateShip, readShipSnapshot } from './pr-checks.mjs';
 import { shipReportFromPr } from './ship-certificate.mjs';
@@ -32,7 +27,7 @@ let cli;
 before(async () => { cli = await startDeployCli(); });
 after(async () => { await cli?.close(); });
 
-function fixture(t, targets = [web], { legacyQa = true } = {}) {
+function fixture(t, targets = [web]) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-deploy-test-'));
   const file = path.join(root, 'fake.json'), config = path.join(root, 'config.json');
   cli.register(file);
@@ -54,10 +49,7 @@ function fixture(t, targets = [web], { legacyQa = true } = {}) {
   const runFile = head => path.join(root, 'landing/deploy', `${head??request.head}.json`);
   const savedRun = () => JSON.parse(fs.readFileSync(runFile()));
   const editRun = fn => { const r=savedRun();fn(r);fs.writeFileSync(runFile(),JSON.stringify(r)); };
-  const call = (command, extra={}) => {
-    if (legacyQa && ['merge', 'outcome'].includes(command)) pinLegacyQaFixtureReports(root);
-    return runDeploy(command, {...request,target:0,...extra}, { now: () => read().clock, sleep: async ms => mutate(s => {s.clock += ms;}) });
-  };
+  const call = (command, extra={}) => runDeploy(command, {...request,target:0,...extra}, { now: () => read().clock, sleep: async ms => mutate(s => {s.clock += ms;}) });
   const prove = async () => { await call('merge'); mutate(s=>{s.domain=s.deployments.new;s.project.latestDeployments=[s.deployments.new];}); return call('prove'); };
   const check = (kind,result='green',id='new',surface='browser',attempt=1,extra={}) => call('check',{kind,result,id,surface,attempt,url:surface==='domain'?'https://probe.vercel.app':`https://${id}.vercel.app`,...extra});
   const badNew = async () => { mutate(s=>s.healthByCommit={}); mutate(s=>s.health=1); await prove(); mutate(s=>s.health=0); for (const attempt of [1,2]) await check('quick','red','new','browser',attempt); await check('quick','green','old'); };
@@ -776,331 +768,85 @@ test('none checks need observed version, merge id and a none target',async t=>{
  const g=fixture(t);await g.prove();await assert.rejects(noneCheck(g,{observed:M}),/mismatches target/);
 });
 
-// MONO-520: QA before merge runs first; a refusal leaves no run and no repair binding, gate.json keeps the lists.
+// MONO-1507: thin QA merge gate — risky tasks require qa: { verdict: 'passed', head, report } or a legacy certificate on disk.
+const qaClaim = (issue, head, overrides = {}) => ({
+  verdict: 'passed',
+  head,
+  report: `https://linear.app/test/issue/${issue}#comment-qa`,
+  ...overrides,
+});
+
 function qaGate(f, issue, head, { green = false } = {}) {
   const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
   registerRisk(f.root, issue, 'risky');
-  const data = JSON.parse(fs.readFileSync(new URL('./fixtures/qa-kinds/ae4.json', import.meta.url)));
   const dir = path.join(f.root, 'qa', issue, head);
-  const abs = rel => { const file = path.join(dir, rel); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, 'evidence'); return file; };
-  const expected = { scope: 'task', issue, head, base: OLD, kind: 'behavior', mode: 'ship', recipeSource: 'config', evidenceRoot: dir,
-    ...data.expected };
-  const qaCert = { scope: 'task', issue, head, base: OLD, mode: 'ship', recipeSource: 'config', gateEligible: true, kind: 'behavior', ...data.certificate };
-  for (const item of qaCert.items) {
-    item.evidence = item.evidence.map(abs);
-    if (green && ['V-BALANCE', 'A-TOPUP'].includes(item.id)) { item.outcome = 'passed'; delete item.reason; item.evidence = [abs(`${item.id}.cast`)]; }
-  }
-  if (green) qaCert.verdict = 'passed';
-  fs.writeFileSync(path.join(dir, 'task-expected.json'), JSON.stringify(expected));
+  fs.mkdirSync(dir, { recursive: true });
+  const qaCert = { scope: 'task', issue, head, base: OLD, mode: 'ship', recipeSource: 'config', gateEligible: true, kind: 'behavior', verdict: green ? 'passed' : 'failed' };
   fs.writeFileSync(path.join(dir, 'task-report.json'), JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify(qaCert) }));
-  fs.writeFileSync(path.join(f.root, 'qa/state.json'), JSON.stringify({ tasks: { [issue]: { head, project: null } }, projects: {} }));
   return path.join(dir, 'gate.json');
 }
 const runFiles = f => fs.existsSync(path.join(f.root, 'landing/deploy')) ? fs.readdirSync(path.join(f.root, 'landing/deploy')).filter(name => name.endsWith('.json')) : [];
-
-test('MONO-650 manual publication and attachment removal agree in QA preparation and Deploy', async t => {
-  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
-  const deploy = fixture(t, [web, local], { legacyQa: false });
-  const f = writeQaFixtureInputs({ root: deploy.root, issue: deploy.request.issue, head: H, base: OLD });
-  const config = readJson(deploy.config);
-  config.qa = f.config.qa; atomicJson(deploy.config, config);
-  const tools = writeVideoTools(path.join(deploy.root, 'video-tools'));
-  const cli = (action, ...flags) => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), ...action.split(' '),
-    '--root', f.root, '--issue', f.issue, '--head', f.head, ...flags], { encoding: 'utf8',
-    env: { ...process.env, PATH: tools + path.delimiter + process.env.PATH } });
-  const { model, effort } = packDefaults().models.roles.qa.claude;
-  const opened = cli('open', '--config', deploy.config, '--family', 'claude', '--model', model, '--effort', effort, '--main-video', f.mainVideo);
-  assert.equal(opened.status, 0, opened.stderr);
-  const run = JSON.parse(opened.stdout);
-  writeFixtureVideo(f.mainVideo);
-  const file = path.join(f.root, 'report-input.json');
-  atomicJson(file, fixtureReport(f, run));
-  const saved = cli('publish', '--part', 'report', '--file', file);
-  assert.equal(saved.status, 0, saved.stderr);
-  assert.deepEqual(fs.readFileSync(JSON.parse(saved.stdout).file), fs.readFileSync(file));
-  const settled = cli('progress settle', '--config', deploy.config, '--ship-report', f.shipReport);
-  assert.equal(settled.status, 0, settled.stderr);
-  assert.equal(JSON.parse(settled.stdout).action, 'closed');
-  const prepare = () => prepareQa({ ...f });
-  const pendingPrep = prepare();
-  assert.equal(pendingPrep.state, 'passed');
-  assert.match(pendingPrep.publicationPending?.[0]?.reason ?? '', /не опубликовано/);
-  // Missing main video file still refuses both prepare and merge.
-  const videoBytes = fs.readFileSync(f.mainVideo);
-  fs.unlinkSync(f.mainVideo);
-  assert.throws(prepare, /не опубликовано/);
-  const blockedNoVideo = await deploy.call('merge');
-  assert.equal(blockedNoVideo.state, 'blocked');
-  assert.match(blockedNoVideo.reason, /не опубликовано/);
-  assert.deepEqual(runFiles(deploy), []);
-  fs.writeFileSync(f.mainVideo, videoBytes);
-  const formatted = cli('publication-body', '--launch-id', run.launch.id);
-  assert.equal(formatted.status, 0, formatted.stderr);
-  const body = path.join(f.root, 'comment-readback.md'), downloaded = path.join(f.root, 'download.mp4');
-  fs.writeFileSync(body, formatted.stdout); fs.copyFileSync(f.mainVideo, downloaded);
-  const confirm = (...flags) => cli('confirm-publication', '--launch-id', run.launch.id, '--comment-id', 'comment-id', '--body-file', body, ...flags);
-  const attachment = ['--attachment-id', 'file-from-readback', '--downloaded-file', downloaded];
-  const confirmed = confirm(...attachment);
-  assert.equal(confirmed.status, 0, confirmed.stderr);
-  assert.equal(prepare().state, 'passed');
-  assert.equal(prepare().publicationPending, undefined);
-  const removed = confirm();
-  assert.equal(removed.status, 1);
-  assert.match(removed.stderr, /не опубликовано.*attachment is missing/);
-  assert.match(prepare().publicationPending?.[0]?.reason ?? '', /не опубликовано/);
-  assert.equal(confirm(...attachment).status, 0);
-  assert.equal((await deploy.call('merge')).state, 'merged');
-  assert.equal(confirm().status, 1);
-  // Publication debt alone does not block prove, local, or outcome; missing main video still does.
-  fs.unlinkSync(f.mainVideo);
-  for (const action of ['prove', 'outcome']) {
-    const refused = await deploy.call(action);
-    assert.equal(refused.state, 'blocked');
-    assert.match(refused.reason, /не опубликовано/);
-  }
-  const refusedInstall = await deploy.call('local', { target: 1 });
-  assert.match(refusedInstall.reason, /не опубликовано/);
-  assert.equal(deploy.read().calls.some(call => call[0] === 'local' && call[1] === 'install'), false);
-  fs.writeFileSync(f.mainVideo, videoBytes);
-  assert.equal(confirm(...attachment).status, 0);
-  assert.notEqual((await deploy.call('prove')).state, 'blocked');
-  assert.equal((await deploy.call('local', { target: 1 })).state, 'proven');
-});
-
-function releasePublication(deploy, issue = deploy.request.issue, head = deploy.request.head) {
-  const f = writeQaFixtureInputs({ root: deploy.root, issue, head, base: OLD, kind: 'no-behavior' });
-  const config = readJson(deploy.config);
-  config.qa = { ...f.config.qa, beforeMerge: true };
-  atomicJson(deploy.config, config);
-  const opened = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: null, videoOmissionReason: 'Comments only' });
-  publishPassFile({ ...f, part: 'report', value: fixtureReport(f, opened) });
-  const bodyFile = path.join(f.dir, 'comment-readback.md');
-  const input = { ...f, launchId: opened.launch.id, commentId: 'comment-id', bodyFile };
-  const confirm = () => {
-    fs.writeFileSync(bodyFile, formatQaPublication(input));
-    confirmQaPublication(input);
-  };
-  const withdraw = () => {
-    fs.writeFileSync(bodyFile, 'The published report is missing');
-    assert.throws(() => confirmQaPublication(input), /не опубликовано/);
-  };
-  confirm();
-  return { confirm, withdraw };
-}
-
 const localRelease = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+const merges = f => f.read().calls.filter(c => c[1] === 'pr' && c[2] === 'merge').length;
+const deployCliScript = fileURLToPath(new URL('./deploy.mjs', import.meta.url));
 
-test('MONO-650 rechecks publication before replaying a local install confirmed not executed', async t => {
-  const f = fixture(t, [localRelease], { legacyQa: false });
-  const publication = releasePublication(f);
-  assert.equal((await f.call('merge')).state, 'merged');
-  f.mutate(s => { s.localUnknown = true; });
-  assert.equal((await f.call('local')).state, 'stopped');
-  publication.withdraw();
-  f.mutate(s => { s.localUnknown = false; });
-  const refused = await f.call('local');
-  assert.equal(refused.state, 'blocked');
-  assert.match(refused.reason, /не опубликовано/);
-  const run = f.savedRun();
-  assert.equal(run.intents[`${run.targets[0].key}:install`].replayed, undefined);
-  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
-  publication.confirm();
-  assert.equal((await f.call('local')).state, 'proven');
-  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 2);
-});
+test('MONO-1507 thin QA merge gate enforces { verdict, head, report } for risky tasks and keeps legacy certificates readable', async t => {
+  const f = fixture(t);
+  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  registerRisk(f.root, 'MONO-423', 'risky');
 
-for (const action of ['local', 'prove']) {
-  test(`MONO-650 legacy run without QA admission requires publication before a new ${action} write`, async t => {
-    const f = fixture(t, [action === 'local' ? localRelease : web], { legacyQa: false });
-    const publication = releasePublication(f);
-    assert.equal((await f.call('merge')).state, 'merged');
-    f.editRun(run => { delete run.qaAdmission; });
-    publication.withdraw();
-    const calls = () => f.read().calls.filter(c => action === 'local' ? c[0] === 'local' && c[1] === 'install' : c[0] === 'vercel' && c.includes('POST'));
-    const refused = await f.call(action);
-    assert.equal(refused.state, 'blocked');
-    assert.match(refused.reason, /не опубликовано/);
-    assert.deepEqual(calls(), []);
-    assert.deepEqual(f.savedRun().intents, {});
-    publication.confirm();
-    if (action === 'prove') f.mutate(s => { s.repeatDomain = true; });
-    assert.equal((await f.call(action)).state, 'proven');
-    assert.equal(calls().length, 1);
-  });
-}
+  // 1. Missing qa blocks without creating a deploy run or reading Vercel baseline.
+  const waiting = await f.call('merge');
+  assert.deepEqual([waiting.state, waiting.qa], ['blocked', 'waiting']);
+  assert.deepEqual(runFiles(f), []);
+  assert.equal(f.read().merged, false);
+  assert.equal(f.read().calls.some(c => c[0] === 'vercel'), false);
 
-test('MONO-650 legacy run observes a completed install without admission and allows local restore', async t => {
-  const f = fixture(t, [localRelease], { legacyQa: false });
-  const publication = releasePublication(f);
-  assert.equal((await f.call('merge')).state, 'merged');
-  f.editRun(run => {
-    delete run.qaAdmission;
-    const target = run.targets[0];
-    target.baseline = f.read().local;
-    run.intents[`${target.key}:install`] = { action: 'install', target: M, at: T };
-  });
-  publication.withdraw();
-  f.mutate(s => {
-    s.local = { copyCommit: M, processCommit: M, startedAt: T, installing: false, restoring: false };
-    s.healthByCommit = { [M]: 1, [OLD]: 0 };
-  });
-  assert.equal((await f.call('local')).state, 'rolled-back');
-  const writes = f.read().calls.filter(c => c[0] === 'local' && c[1] !== 'status');
-  assert.deepEqual(writes, [['local', 'restore', OLD]]);
-  assert.equal(f.read().local.processCommit, OLD);
-  assert.equal((await f.call('outcome')).outcome, 'откатили');
-});
+  // 2. Non-passed verdict, foreign head, or foreign/missing Linear report URL all block cleanly.
+  for (const [label, claim] of [
+    ['failed verdict', qaClaim('MONO-423', H, { verdict: 'failed' })],
+    ['unverified verdict', qaClaim('MONO-423', H, { verdict: 'unverified' })],
+    ['wrong head', qaClaim('MONO-423', F)],
+    ['foreign issue report', qaClaim('MONO-423', H, { report: 'https://linear.app/test/issue/MONO-999#comment-1' })],
+    ['non-Linear report', qaClaim('MONO-423', H, { report: 'https://example.com/report' })],
+  ]) {
+    const blocked = await f.call('merge', { qa: claim });
+    assert.deepEqual([blocked.state, blocked.qa], ['blocked', 'failed'], label);
+    assert.deepEqual(runFiles(f), [], label);
+    assert.equal(f.read().merged, false, label);
+  }
 
-test('MONO-650 release holds the QA state and task mutexes through the install command', async t => {
-  const f = fixture(t, [localRelease], { legacyQa: false });
-  releasePublication(f);
-  assert.equal((await f.call('merge')).state, 'merged');
-  const probes = [
-    { kind: 'state-write', root: f.root, source: path.join(f.root, 'qa/state.json'), target: path.join(f.root, 'state-probe.json') },
-    { kind: 'task-try', root: f.root, issue: f.request.issue },
-  ];
-  // Ask another host process to take each mutex while the install is executing.
-  fs.appendFileSync(path.join(f.root, 'local.mjs'), `
-import { spawnSync, execFileSync } from 'node:child_process';
-if (verb === 'install') {
-  s.releaseProbes = ${JSON.stringify(probes)}.map(probe =>
-    spawnSync(process.execPath, [${JSON.stringify(probeScript)}, JSON.stringify(probe)], { encoding: 'utf8' }).status);
-  fs.writeFileSync(p, JSON.stringify(s));
-}
-`);
-  assert.equal((await f.call('local')).state, 'proven');
-  assert.deepEqual(f.read().releaseProbes, [1, 1]);
-});
-
-test('MONO-650 recovery of an already merged run reads the repaired QA state before release', async t => {
-  const f = fixture(t, [localRelease], { legacyQa: false });
-  const publication = releasePublication(f);
-  const stateFile = path.join(f.root, 'qa/state.json'), good = readJson(stateFile);
-  atomicJson(stateFile, { tasks: {}, projects: {} });
-  publication.withdraw();
-  f.mutate(s => { s.merged = true; });
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.match((await f.call('local')).reason, /current task\/head missing/);
-  atomicJson(stateFile, { ...readJson(stateFile), ...good });
-  assert.match((await f.call('local')).reason, /не опубликовано/);
-  publication.confirm();
-  assert.equal((await f.call('local')).state, 'proven');
-});
-
-test('MONO-650 Vercel rollback stays available and first promote rechecks the repair publication', async t => {
-  const f = fixture(t, [web], { legacyQa: false });
-  const original = releasePublication(f);
-  await f.badNew();
-  original.withdraw();
-  assert.equal((await f.call('rollback', { repairIssue: 'MONO-424' })).state, 'rolled-back');
-  assert.equal((await f.call('outcome')).outcome, 'откатили');
-  // Prepare the actual repair with the same production rollback record.
-  f.request.head = F; f.request.issue = 'MONO-424'; f.request.certificate = cert(F, f.request.issue);
-  f.mutate(s => {
-    s.head = F; s.merge = FM; s.main = FM; s.merged = false; s.checks[0].checkSuite.commit.oid = F;
-    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }];
-    s.deployments.fix = { ...s.deployments.new, id: 'fix', url: 'fix.vercel.app', meta: { githubCommitSha: FM }, readySubstate: 'STAGED' };
-    s.project.latestDeployments = [s.deployments.fix];
-  });
-  const repair = releasePublication(f);
-  assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
-  assert.equal((await f.call('prove')).state, 'repair-ready');
-  await f.check('quick', 'green', 'fix');
-  await f.check('scenario', 'green', 'fix');
-  repair.withdraw();
-  const refused = await f.call('return');
-  assert.equal(refused.state, 'blocked');
-  assert.match(refused.reason, /не опубликовано/);
-  assert.equal(f.read().domain.id, 'old');
-  assert.equal(f.read().calls.some(c => c[0] === 'vercel' && c[1] === 'promote'), false);
-  repair.confirm();
-  f.mutate(s => { s.health = 1; });
-  assert.equal((await f.call('return')).state, 'awaiting-prod-check');
-  assert.equal(f.read().domain.id, 'fix');
-  repair.withdraw();
-  f.mutate(s => { s.health = 0; });
-  assert.match((await f.call('return')).reason, /return canceled/);
-  assert.equal(f.read().domain.id, 'old');
-});
-
-test('MONO-650 Deploy requires publication after a late certificate', async t => {
-  const deploy = fixture(t, [web], { legacyQa: false });
-  const f = writeQaFixtureInputs({ root: deploy.root, issue: deploy.request.issue, head: H, base: OLD, kind: 'no-behavior' });
-  const config = readJson(deploy.config); config.qa = f.config.qa; atomicJson(deploy.config, config);
-  const reportFile = path.join(f.dir, 'task-report.json');
-  const report = fixtureReport(f);
-  atomicJson(reportFile, { verdict: 'passed' });
-  const prepare = () => prepareQa(f);
-  atomicJson(reportFile, report);
-  assert.throws(prepare, /не опубликовано/);
-  assert.match((await deploy.call('merge')).reason, /не опубликовано/);
-  const { openQaPass, publishPassFile } = await import('./qa-progress.mjs');
-  const { confirmQaPublication, formatQaPublication } = await import('./qa-publication.mjs');
-  const retry = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: null, videoOmissionReason: 'Comments only' });
-  publishPassFile({ ...f, part: 'report', value: fixtureReport(f, retry) });
-  const bodyFile = path.join(f.root, 'comment-readback.md');
-  fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: retry.launch.id }));
-  confirmQaPublication({ ...f, launchId: retry.launch.id, commentId: 'comment-id', bodyFile });
-  assert.equal(prepare().state, 'passed');
-  assert.equal((await deploy.call('merge')).state, 'merged');
-});
-
-test('MONO-520 QA refusal returns blocked without a run file; gate.json and the outcome carry the four lists', async t => {
-  const f = fixture(t), gate = qaGate(f, 'MONO-423', H);
-  const r = await f.call('merge');
-  assert.equal(r.state, 'blocked'); assert.equal(r.qa, 'failed'); assert.match(r.lines[0], /тестировщик держит/);
-  assert.deepEqual(r.lists.holding.map(row => row.item).sort(), ['A-TOPUP', 'V-BALANCE']);
-  assert.deepEqual(JSON.parse(fs.readFileSync(gate)).lists.standGap.map(row => row.item), ['L-EMPTY']);
-  assert.deepEqual(runFiles(f), []); assert.equal(f.read().merged, false);
-  assert.equal(f.read().calls.some(c => c[0] === 'vercel'), false, 'no production baseline read before QA');
-  qaGate(f, 'MONO-423', H, { green: true });
-  assert.equal((await f.call('merge')).state, 'merged');
-  const saved = JSON.parse(fs.readFileSync(gate));
-  assert.equal(saved.state, 'passed'); assert.deepEqual(saved.lists.holding, []);
+  // 3. Valid qa claim merges, records qaAdmission.qa and gate.json, and reaches outcome.
+  const validClaim = qaClaim('MONO-423', H);
+  const merged = await f.call('merge', { qa: validClaim });
+  assert.equal(merged.state, 'merged');
+  assert.deepEqual(f.savedRun().qaAdmission.qa, validClaim);
+  const savedGate = readJson(path.join(f.root, 'qa/MONO-423', H, 'gate.json'));
+  assert.deepEqual([savedGate.state, savedGate.report], ['passed', validClaim.report]);
   await f.call('prove');
   const out = await f.call('outcome');
-  assert.equal(out.qa.state, 'passed');
-  assert.deepEqual(Object.keys(out.qa.lists), ['passed', 'holding', 'polish', 'standGap', 'separate']);
-  assert.deepEqual(out.qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
+  assert.equal(out.state, 'closed');
+  assert.deepEqual(out.qa, { state: 'passed', report: validClaim.report });
+
+  // 4. Legacy mono-qa certificate on disk still merges without request.qa.
+  const legacy = fixture(t);
+  qaGate(legacy, 'MONO-423', H, { green: false });
+  assert.deepEqual([(await legacy.call('merge')).state, (await legacy.call('merge')).qa], ['blocked', 'failed']);
+  qaGate(legacy, 'MONO-423', H, { green: true });
+  assert.equal((await legacy.call('merge')).state, 'merged');
+  await legacy.call('prove');
+  assert.equal((await legacy.call('outcome')).qa.state, 'passed');
+
+  // 5. qa.beforeMerge: false and qa.enabled: false merge risky tasks without request.qa.
+  for (const patch of [{ beforeMerge: false }, { beforeMerge: true, enabled: false }]) {
+    const g = fixture(t);
+    const c = readJson(g.config); Object.assign(c.qa, patch); atomicJson(g.config, c);
+    registerRisk(g.root, 'MONO-423', 'risky');
+    assert.equal((await g.call('merge')).state, 'merged');
+  }
 });
-test('MONO-522 the polish task merged by PR: look in taskCriteria holds; the outcome names the polish task', async t => {
-  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true });
-  const stateFile = path.join(f.root, 'qa/state.json'), expectedFile = path.join(path.dirname(gate), 'task-expected.json');
-  fs.writeFileSync(stateFile, JSON.stringify({ tasks: { 'MONO-423': { head: H, project: null, polish: true } }, projects: {} }));
-  // The polish pass needs every look as a task criterion.
-  const r = await f.call('merge');
-  assert.equal(r.state, 'blocked'); assert.match(r.reason, /look item L-EMPTY must be in taskCriteria/);
-  const expected = JSON.parse(fs.readFileSync(expectedFile)); expected.taskCriteria.push('L-EMPTY');
-  fs.writeFileSync(expectedFile, JSON.stringify(expected));
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.equal(JSON.parse(fs.readFileSync(gate)).polish, 'issue');
-  await f.call('prove');
-  const out = await f.call('outcome');
-  assert.deepEqual([out.qa.polish, out.qa.closing], ['issue', undefined]);
-  // A stand gap still out of reach stays in the report: the task merged with it.
-  assert.deepEqual(out.qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
-});
-test('MONO-522 the project polish task merged by PR: the outcome carries the owner line for the project close', async t => {
-  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true }), dir = path.dirname(gate);
-  const expectedFile = path.join(dir, 'task-expected.json'), expected = JSON.parse(fs.readFileSync(expectedFile));
-  expected.taskCriteria.push('L-EMPTY'); fs.writeFileSync(expectedFile, JSON.stringify(expected));
-  const before = 'c'.repeat(40), build = [{ issue: 'MONO-400', head: before }, { issue: 'MONO-423', head: H }];
-  fs.writeFileSync(path.join(f.root, 'qa/state.json'), JSON.stringify({ tasks: { 'MONO-423': { head: H, project: 'p' }, 'MONO-400': { head: before, project: 'p' } },
-    projects: { p: { issues: [{ issue: 'MONO-400', head: before, statusType: 'completed', mergedAt: '2026-12-01T00:00:00Z', labels: [] },
-      { issue: 'MONO-423', head: H, statusType: 'started', mergedAt: null, labels: ['Доводка'] }] } } }));
-  const proof = path.join(dir, 'r1.cast'); fs.writeFileSync(proof, 'evidence');
-  const items = [{ id: 'R1', source: 'requirement', expectation: 'Whole project flow works' }];
-  const project = { scope: 'project', project: 'p', issue: 'MONO-423', head: H, base: OLD, kind: 'behavior', mode: 'ship', recipeSource: 'config',
-    evidenceRoot: dir, build, expectedItems: items, taskCriteria: [] };
-  fs.writeFileSync(path.join(dir, 'project-expected.json'), JSON.stringify(project));
-  fs.writeFileSync(path.join(dir, 'project-report.json'), JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify({ ...project,
-    gateEligible: true, verdict: 'passed', items: items.map(item => ({ ...item, outcome: 'passed', evidence: [proof] })) }) }));
-  assert.equal((await f.call('merge')).state, 'merged');
-  await f.call('prove');
-  const out = await f.call('outcome');
-  assert.deepEqual([out.qa.polish, out.qa.closing], ['project', 'мобильный выпуск решает владелец']);
-});
-test('MONO-520 waiting tester blocks merge without a run; a run merged before gate.json closes without lists', async t => {
+
+test('MONO-520 waiting tester blocks merge without a run; turning beforeMerge off replaces stale gate.json', async t => {
   const f = fixture(t);
   const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
   registerRisk(f.root, 'MONO-423', 'risky');
@@ -1111,6 +857,7 @@ test('MONO-520 waiting tester blocks merge without a run; a run merged before ga
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'qa/MONO-423', H, 'gate.json'))).state, 'not-connected', 'a later unconnected merge replaces the stale gate');
   assert.equal(Object.hasOwn(await f.call('outcome'), 'qa'), false);
 });
+
 test('MONO-520 a refused repair build never binds the repair; the next build of the same PR merges', async t => {
   const f = fixture(t);
   await f.badNew(); await f.call('rollback', { repairIssue: 'MONO-424' }); await f.call('outcome');
@@ -1129,18 +876,6 @@ test('MONO-520 a refused repair build never binds the repair; the next build of 
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
 });
 
-// MONO-529 (finding 6): QA is read again right before `gh pr merge`; a pass opened on this SHA after the first check
-// holds the merge, and a repair head refused after green QA never binds the repair.
-test('MONO-529 finding 6: a QA pass opened on the same SHA during the pre-merge reads holds the merge', async t => {
-  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true });
-  f.mutate(s => { s.writeOnSnapshot = { file: path.join(path.dirname(gate), 'task-progress.json'),
-    body: JSON.stringify({ issue: 'MONO-423', head: H, scope: 'task', pass: 2, results: {}, steps: [], pauses: [{ at: '2026-11-15T10:00:00.000Z', reason: 'stand' }], closedAt: null }) }; });
-  const r = await f.call('merge');
-  assert.deepEqual([r.state, r.qa], ['blocked', 'waiting']); assert.match(r.reason, /task pass 2 .* is not finished/);
-  assert.equal(f.read().merged, false); assert.deepEqual(runFiles(f), []);
-  assert.equal(JSON.parse(fs.readFileSync(gate)).state, 'waiting', 'gate.json keeps the last check');
-  assert.equal(f.read().calls.some(c => c[0] === 'gh' && c[1] === 'pr' && c[2] === 'merge'), false);
-});
 test('MONO-529 finding 6: a repair head refused after green QA never binds; the next head of the same PR merges', async t => {
   const f = fixture(t);
   await f.badNew(); await f.call('rollback', { repairIssue: 'MONO-424' }); await f.call('outcome');
@@ -1153,12 +888,12 @@ test('MONO-529 finding 6: a repair head refused after green QA never binds; the 
   f.mutate(s => { s.checks[0].conclusion = 'FAILURE'; });
   await assert.rejects(f.call('merge', { fix: 'MONO-424' }), /checks unfinished or red/);
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix ?? null, null, 'QA was green, Ship checks were not: no binding');
-  // A binding left on an unmerged head of the same PR (an earlier pack bound before its checks) gives way too.
   const rb = JSON.parse(fs.readFileSync(f.rbFile())); rb.fix = { issue: 'MONO-424', pr: 1, head: F }; fs.writeFileSync(f.rbFile(), JSON.stringify(rb));
   const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true });
   assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
 });
+
 test('MONO-529 review: gh refusing the merge of a repair head leaves its run; the next head of the PR supersedes it', async t => {
   const f = fixture(t);
   await f.badNew(); await f.call('rollback', { repairIssue: 'MONO-424' }); await f.call('outcome');
@@ -1177,6 +912,7 @@ test('MONO-529 review: gh refusing the merge of a repair head leaves its run; th
   const stale = JSON.parse(fs.readFileSync(path.join(f.root, 'landing/deploy', `${F}.json`)));
   assert.deepEqual([typeof stale.closedAt, stale.supersededBy, stale.merge ?? null], ['number', G, null]);
 });
+
 test('MONO-529 review 2: a superseded head that returns gets a fresh run; a next head merged outside Deploy still resumes', async t => {
   const f = fixture(t);
   await f.badNew(); await f.call('rollback', { repairIssue: 'MONO-424' }); await f.call('outcome');
@@ -1191,13 +927,11 @@ test('MONO-529 review 2: a superseded head that returns gets a fresh run; a next
   const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true });
   f.mutate(s => { s.checks[0].conclusion = 'FAILURE'; });
   await assert.rejects(f.call('merge', { fix: 'MONO-424' }), /checks unfinished or red/);
-  // The PR goes back to F: its superseded run is replaced by a fresh one and the merge reaches its outcome.
   toHead(F); qaGate(f, 'MONO-424', F, { green: true });
   const back = await f.call('merge', { fix: 'MONO-424' });
   assert.equal(back.state, 'merged', back.reason);
   const fresh = JSON.parse(fs.readFileSync(path.join(f.root, 'landing/deploy', `${F}.json`)));
   assert.deepEqual([fresh.supersededBy, fresh.closedAt ?? null, fresh.merge], [undefined, null, FM]);
-  // A refused head followed by a head merged outside Deploy: the refused run gives way and the merged head resumes.
   const g = fixture(t);
   await g.badNew(); await g.call('rollback', { repairIssue: 'MONO-424' }); await g.call('outcome');
   const move = (head, merged = false) => {
@@ -1211,440 +945,6 @@ test('MONO-529 review 2: a superseded head that returns gets a fresh run; a next
   move(G, true);
   assert.equal((await g.call('merge', { fix: 'MONO-424' })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(g.rbFile())).fix.head, G);
-});
-const probeScript = fileURLToPath(new URL('./fixtures/qa-mutex-probe.mjs', import.meta.url));
-test('MONO-529 review: the task mutex is held from the last QA check through gh pr merge', async t => {
-  const f = fixture(t); qaGate(f, 'MONO-423', H, { green: true });
-  f.mutate(s => { s.probeScript = probeScript; s.probeMutex = { kind: 'task-try', root: f.root, issue: 'MONO-423' }; });
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.equal(f.read().probe, 'held');
-});
-// Greptile P1 on #401: the late gate and the choice of locks use one snapshot of qa/state.json read under the state
-// mutex; a host refresh of the state (here: adding a project task while the merge runs) cannot land before the merge.
-test('MONO-529 Greptile: a host state write injected during the merge waits for it; the gate reads the snapshot it locked', async t => {
-  const f = fixture(t); qaGate(f, 'MONO-423', H, { green: true });
-  const stateFile = path.join(f.root, 'qa/state.json'), changed = path.join(f.root, 'changed-state.json');
-  fs.writeFileSync(changed, JSON.stringify({ tasks: { 'MONO-423': { head: H, project: 'p' }, 'MONO-500': { head: OLD, project: 'p' } },
-    projects: { p: { issues: [{ issue: 'MONO-423', head: H, statusType: 'started', mergedAt: null, labels: [] },
-      { issue: 'MONO-500', head: OLD, statusType: 'started', mergedAt: null, labels: [] }] } } }));
-  f.mutate(s => { s.probeScript = probeScript; s.probeMutex = { kind: 'state-write', root: f.root, source: changed, target: stateFile }; });
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.equal(f.read().probe, 'held', 'the injected state write was refused while Deploy held the state');
-  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(stateFile)).tasks), ['MONO-423'], 'the state the gate read is the state at merge');
-  // After the merge the host writes the state through the same lock.
-  // The merge advanced the revision: a refresh read before it (revision 0) is stale, a fresh one lands.
-  const write = expect => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'state-write', '--root', f.root, '--file', changed, '--expect', expect], { encoding: 'utf8' });
-  assert.equal(write('0').status, 2);
-  const cli = write('1');
-  assert.equal(cli.status, 0, cli.stderr);
-  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(stateFile)).tasks), ['MONO-423', 'MONO-500']);
-});
-
-// MONO-529 (finding 10): a PR Deploy first sees already merged still records the gate.json of its head, and an ungated
-// merge of a connected product records one too, so the polish input never reads a missing source as empty.
-test('MONO-529 finding 10: gate.json for a PR merged before Deploy saw it and for an ungated merge', async t => {
-  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true });
-  f.mutate(s => { s.merged = true; });
-  assert.equal(fs.existsSync(gate), false);
-  assert.equal((await f.call('merge')).state, 'merged');
-  const saved = JSON.parse(fs.readFileSync(gate));
-  assert.deepEqual([saved.state, saved.lists.standGap.map(row => row.item)], ['passed', ['L-EMPTY']]);
-  assert.equal(f.read().calls.some(c => c[0] === 'gh' && c[1] === 'pr' && c[2] === 'merge'), false, 'nothing merged again');
-  // beforeMerge:false: the merge is not gated, gate.json says so.
-  const g = fixture(t);
-  assert.equal((await g.call('merge')).state, 'merged');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(g.root, 'qa/MONO-423', H, 'gate.json'))).state, 'not-connected');
-});
-
-// MONO-529 review round 1 (Codex): a backfill written before the host had QA state is unfinished; the next merge call
-// on the merged PR reads QA again and records the finished gate.
-test('MONO-529 review: an unfinished backfilled gate.json of a merged PR is read again', async t => {
-  const f = fixture(t);
-  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
-  registerRisk(f.root, 'MONO-423', 'risky');
-  f.mutate(s => { s.merged = true; });
-  assert.equal((await f.call('merge')).state, 'merged');
-  const file = path.join(f.root, 'qa/MONO-423', H, 'gate.json');
-  assert.equal(JSON.parse(fs.readFileSync(file)).state, 'waiting');
-  qaGate(f, 'MONO-423', H, { green: true });
-  assert.equal((await f.call('merge')).state, 'merged');
-  const saved = JSON.parse(fs.readFileSync(file));
-  assert.deepEqual([saved.state, saved.lists.standGap.map(row => row.item)], ['passed', ['L-EMPTY']]);
-});
-
-// MONO-529 review round 2 (Codex): a gate.json written before a merge Deploy never confirmed is provisional; a gate
-// recorded after the closeout still reaches the outcome; an ungated merge keeps the lists of a pass that ran and never
-// stops on an unwritable qa/.
-test('MONO-529 review 2: provisional gate is read again, late gate reaches the closed outcome, ungated lists and read-only qa/', async t => {
-  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true });
-  const file = gate;
-  // A passed record of an earlier check whose merge Deploy never confirmed (gh refused; merged elsewhere later).
-  fs.writeFileSync(file, JSON.stringify({ issue: 'MONO-423', head: H, state: 'passed', closesProject: true, lists: { passed: [], holding: [], polish: [], standGap: [], separate: [] } }));
-  f.mutate(s => { s.merged = true; });
-  assert.equal((await f.call('merge')).state, 'merged');
-  const saved = JSON.parse(fs.readFileSync(file));
-  assert.deepEqual([saved.closesProject, saved.lists.standGap.map(row => row.item)], [undefined, ['L-EMPTY']], 'read again, not trusted');
-  // The closed outcome picks up a gate.json recorded after it.
-  await f.call('prove'); fs.rmSync(file);
-  const out = await f.call('outcome'); assert.equal(Object.hasOwn(out, 'qa'), false);
-  fs.writeFileSync(file, JSON.stringify(saved));
-  assert.deepEqual((await f.call('outcome')).qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
-  // beforeMerge:false: a pass that ran on the head still gives its lists; a read-only qa/ never stops the merge.
-  const g = fixture(t), ungated = qaGate(g, 'MONO-423', H, { green: true });
-  const cfg = JSON.parse(fs.readFileSync(g.config)); cfg.qa.beforeMerge = false; fs.writeFileSync(g.config, JSON.stringify(cfg));
-  assert.equal((await g.call('merge')).state, 'merged');
-  const recorded = JSON.parse(fs.readFileSync(ungated));
-  assert.deepEqual([recorded.state, recorded.lists.standGap.map(row => row.item)], ['not-connected', ['L-EMPTY']]);
-  const h = fixture(t), dir = path.join(h.root, 'qa/MONO-423', H);
-  fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'gate.json'), '{}'); fs.chmodSync(dir, 0o500);
-  try { assert.equal((await h.call('merge')).state, 'merged'); } finally { fs.chmodSync(dir, 0o700); }
-});
-
-// MONO-529 Greptile: an ungated record is read again on every merge call, so a tester pass run on request after the
-// merge still brings its lists (stand gaps for the polish task).
-test('MONO-529 Greptile: a later on-request pass reaches the gate.json of an ungated merge', async t => {
-  const f = fixture(t);
-  assert.equal((await f.call('merge')).state, 'merged');
-  const file = path.join(f.root, 'qa/MONO-423', H, 'gate.json');
-  const first = JSON.parse(fs.readFileSync(file));
-  assert.deepEqual([first.state, first.lists?.standGap ?? []], ['not-connected', []], 'no pass yet: nothing to carry');
-  qaGate(f, 'MONO-423', H, { green: true });
-  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = false; fs.writeFileSync(f.config, JSON.stringify(cfg));
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.deepEqual(JSON.parse(fs.readFileSync(file)).lists.standGap.map(row => row.item), ['L-EMPTY']);
-});
-
-// MONO-529 review 3 (P1 7): the decision to merge without the tester and the outcome of the pass that ran are kept apart.
-// A finished pass brings standGap and separate to the outcome; an open pass at merge is not a finished source; no pass
-// saved is an explicit, finished, empty outcome.
-test('MONO-529 review 3: an ungated merge keeps the tester outcome apart; an open pass is not finished', async t => {
-  const ungated = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = false; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
-  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true }); ungated(f);
-  const report = path.join(path.dirname(gate), 'task-report.json');
-  const cert = JSON.parse(JSON.parse(fs.readFileSync(report)).certificate.replace(/^mono-qa certificate\n/, ''));
-  cert.bugs = [{ id: 'S1', class: 'successor', why: 'copy', summary: 'label typo' }];
-  fs.writeFileSync(report, JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }));
-  assert.equal((await f.call('merge')).state, 'merged');
-  const saved = JSON.parse(fs.readFileSync(gate));
-  assert.deepEqual([saved.state, saved.tester.state, saved.tester.finished], ['not-connected', 'passed', true]);
-  await f.call('prove');
-  const out = await f.call('outcome');
-  assert.deepEqual([out.qa.state, out.qa.tester, out.qa.lists.standGap.map(row => row.item), out.qa.lists.separate.map(row => row.bug)],
-    ['not-connected', 'passed', ['L-EMPTY'], ['S1']]);
-  // A retry of the pass is open at merge: the record is not a finished source and the outcome carries no lists.
-  const g = fixture(t), open = qaGate(g, 'MONO-423', H, { green: true }); ungated(g);
-  const dir = path.dirname(open);
-  fs.writeFileSync(path.join(dir, 'task-progress.json'), JSON.stringify({ issue: 'MONO-423', head: H, scope: 'task', pass: 2, closedAt: null, results: {}, steps: [], pauses: [], resumes: [] }));
-  assert.equal((await g.call('merge')).state, 'merged');
-  const waiting = JSON.parse(fs.readFileSync(open));
-  assert.deepEqual([waiting.state, waiting.tester.state, waiting.tester.finished], ['not-connected', 'waiting', false]);
-  await g.call('prove');
-  assert.equal(Object.hasOwn(await g.call('outcome'), 'qa'), false);
-  // No pass saved on the head: finished, with nothing to carry.
-  const h = fixture(t);
-  fs.mkdirSync(path.join(h.root, 'qa'), { recursive: true });
-  const stateFile = path.join(h.root, 'qa/state.json'), copy = path.join(h.root, 'copy.json');
-  fs.writeFileSync(stateFile, JSON.stringify({ tasks: { 'MONO-423': { head: H, project: null } }, projects: {} }));
-  fs.copyFileSync(stateFile, copy);
-  // The ungated merge holds the state mutex (close-polish never sees main move under it) and advances the revision.
-  h.mutate(s => { s.probeScript = probeScript; s.probeMutex = { kind: 'state-write', root: h.root, source: copy, target: stateFile }; });
-  assert.equal((await h.call('merge')).state, 'merged');
-  assert.equal(h.read().probe, 'held');
-  assert.equal(JSON.parse(fs.readFileSync(stateFile)).revision, 1, 'a refresh read before the merge is now stale');
-  const none = JSON.parse(fs.readFileSync(path.join(h.root, 'qa/MONO-423', H, 'gate.json')));
-  assert.deepEqual([none.state, none.tester?.state, none.tester?.finished], ['not-connected', 'none', true]);
-  // Closed with nothing to carry, then an on-request pass finishes: the closed outcome brings its lists.
-  await h.call('prove'); assert.deepEqual((await h.call('outcome')).qa?.lists?.standGap ?? [], []);
-  qaGate(h, 'MONO-423', H, { green: true }); ungated(h);
-  assert.equal((await h.call('merge')).state, 'merged');
-  assert.deepEqual((await h.call('outcome')).qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
-});
-
-const merges = f => f.read().calls.filter(c => c[1] === 'pr' && c[2] === 'merge').length;
-const deployCliScript = fileURLToPath(new URL('./deploy.mjs', import.meta.url));
-
-// MONO-529 review 3 (P1 1): only a confirmed merge advances qa/state.json, and it always does. A failed write of the
-// state (one rename refused) does not report the merge and keeps the run from closing; the next merge call advances
-// it. A lost merge answer is repaired by the call through the already merged PR. A merge command that answered but
-// never merged writes no mergedAt.
-test('MONO-529 review 3: a confirmed merge advances the state revision on every path, an unconfirmed one never', async t => {
-  const stateFile = f => path.join(f.root, 'qa/state.json'), state = f => JSON.parse(fs.readFileSync(stateFile(f)));
-  // Write failure: one refused rename of qa/state.json.
-  const f = fixture(t); qaGate(f, 'MONO-423', H, { green: true });
-  let refuse = 1; const rename = fs.renameSync;
-  t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
-  await assert.rejects(f.call('merge'), /merge confirmed, qa\/state.json not advanced \(EIO/);
-  assert.deepEqual([f.read().merged, state(f).revision], [true, undefined]);
-  await assert.rejects(f.call('outcome'), /merge not recorded in qa\/state.json; repeat merge/);
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.equal(state(f).revision, 1);
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.equal(state(f).revision, 1, 'advanced once per merge');
-  // Lost merge answer: the PR merged, gh failed; the retry through the merged PR advances the state.
-  const g = fixture(t); qaGate(g, 'MONO-423', H, { green: true });
-  g.mutate(s => { s.mergeLost = true; });
-  await assert.rejects(g.call('merge'), /connection reset/);
-  assert.deepEqual([g.read().merged, state(g).revision], [true, undefined]);
-  assert.equal((await g.call('merge')).state, 'merged');
-  assert.equal(state(g).revision, 1);
-  // A merge command that answered without merging: no mergedAt and no revision until GitHub confirms the merge.
-  const h = fixture(t); fs.mkdirSync(path.join(h.root, 'qa'), { recursive: true });
-  fs.writeFileSync(stateFile(h), JSON.stringify({ tasks: { 'MONO-423': { head: H, project: 'p' } },
-    projects: { p: { issues: [{ issue: 'MONO-423', head: H, statusType: 'started', mergedAt: null, labels: [] }] } } }));
-  h.mutate(s => { s.mergeNoop = true; });
-  await assert.rejects(h.call('merge'), /merge not confirmed/);
-  assert.deepEqual([state(h).projects.p.issues[0].mergedAt, state(h).revision], [null, undefined]);
-  h.mutate(s => { s.merged = true; });
-  assert.equal((await h.call('merge')).state, 'merged');
-  assert.deepEqual([state(h).projects.p.issues[0].mergedAt, state(h).revision], [new Date(T).toISOString(), 1]);
-});
-
-// MONO-529 review 3 (P1 7, old path): with `beforeMerge: false` the closeout gets the rows of each finished pass. A green
-// task pass with a successor reaches the outcome while the project pass of the same build has no report yet.
-test('MONO-529 review 3: an ungated outcome keeps the finished task rows while the project pass waits', async t => {
-  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true }), dir = path.dirname(gate);
-  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = false; fs.writeFileSync(f.config, JSON.stringify(cfg));
-  const report = path.join(dir, 'task-report.json');
-  const qaCert = JSON.parse(JSON.parse(fs.readFileSync(report)).certificate.replace(/^mono-qa certificate\n/, ''));
-  qaCert.bugs = [{ id: 'S1', class: 'successor', why: 'copy', summary: 'label typo' }];
-  fs.writeFileSync(report, JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify(qaCert) }));
-  // This task is the project's last build; its project pass is saved but not reported.
-  fs.writeFileSync(path.join(f.root, 'qa/state.json'), JSON.stringify({ tasks: { 'MONO-423': { head: H, project: 'p' }, 'MONO-500': { head: OLD, project: 'p' } },
-    projects: { p: { issues: [{ issue: 'MONO-423', head: H, statusType: 'started', mergedAt: null, labels: [] },
-      { issue: 'MONO-500', head: OLD, statusType: 'completed', mergedAt: '2026-11-01T00:00:00Z', labels: [] }] } } }));
-  fs.writeFileSync(path.join(dir, 'project-expected.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(dir, 'task-expected.json'))), scope: 'project' }));
-  assert.equal((await f.call('merge')).state, 'merged');
-  const saved = JSON.parse(fs.readFileSync(gate));
-  assert.deepEqual([saved.tester.state, saved.tester.finished, saved.tester.scopes],
-    ['waiting', false, { task: { state: 'passed', finished: true }, project: { state: 'waiting', finished: false } }]);
-  await f.call('prove');
-  const out = await f.call('outcome');
-  assert.deepEqual([out.qa.tester, out.qa.scopes, out.qa.lists.separate.map(row => `${row.scope}:${row.bug}`), out.qa.lists.standGap.map(row => row.item)],
-    ['waiting', { task: 'passed', project: 'waiting' }, ['task:S1'], ['L-EMPTY']]);
-});
-
-// MONO-529 review 3 round 1 (Codex, P1): a gated merge whose state write failed keeps its run open, and its owed
-// advance (run qaRevision null) holds every later gated merge on that root until its own merge call is repeated.
-// MONO-529 review 4: only a gated merge owes it; an ungated one never does (see «owes no state advance»).
-test('MONO-529 review 3: an owed state advance of a gated merge holds the next gated merge', async t => {
-  const f = fixture(t), state = () => JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json')));
-  qaGate(f, 'MONO-423', H, { green: true });
-  let refuse = 1; const rename = fs.renameSync;
-  t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
-  await assert.rejects(f.call('merge'), /qa\/state.json not advanced/);
-  assert.equal(f.savedRun().qaRevision, null);
-  // The next task is gated and green, but the earlier merge is not in qa/state.json yet.
-  const toHead = (head, issue, merged) => {
-    f.request.head = head; f.request.issue = issue; f.request.certificate = cert(head, issue);
-    f.mutate(s => { s.head = head; s.merged = merged; s.checks[0].checkSuite.commit.oid = head;
-      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock).toISOString() }]; });
-  };
-  toHead(F, 'MONO-424', false); qaGate(f, 'MONO-424', F, { green: true });
-  const held = await f.call('merge');
-  assert.deepEqual([held.state, f.read().merged], ['blocked', false]);
-  assert.match(held.reason, /merge of MONO-423 \(a{40}\) is not recorded in qa\/state.json; repeat its deploy merge/);
-  // Repeating the earlier merge call records it and lets its run close; the gated merge then goes ahead.
-  const revision = state().revision ?? 0;
-  toHead(H, 'MONO-423', true);
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.equal(state().revision, revision + 1);
-  await f.call('prove'); assert.equal((await f.call('outcome')).state, 'closed');
-  toHead(F, 'MONO-424', false);
-  assert.equal((await f.call('merge')).state, 'merged');
-});
-
-// MONO-529 review 3 round 2 (Codex): repaying an owed state advance is all a repeated merge call of a recorded merge
-// does, so a rollback since (only its repair Issue may merge) never blocks it; a recipe removed after a lost merge answer
-// still lets the retry advance an existing state; an invalid gated recipe keeps its structured refusal.
-test('MONO-529 review 3: an owed advance is repaid past a rollback, without a recipe, and an invalid recipe still refuses as before', async t => {
-  const f = fixture(t), state = g => JSON.parse(fs.readFileSync(path.join(g.root, 'qa/state.json')));
-  qaGate(f, 'MONO-423', H, { green: true });
-  let refuse = 1; const rename = fs.renameSync;
-  t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
-  // A gated merge owes the advance; the new build is bad and production is rolled back before the debt is repaid.
-  f.mutate(s => { s.healthByCommit = {}; s.health = 1; });
-  await assert.rejects(f.call('merge'), /qa\/state.json not advanced/); assert.equal(f.savedRun().qaRevision, null);
-  f.mutate(s => { s.domain = s.deployments.new; s.project.latestDeployments = [s.deployments.new]; }); await f.call('prove'); f.mutate(s => { s.health = 0; });
-  for (const attempt of [1, 2]) await f.check('quick', 'red', 'new', 'browser', attempt);
-  await f.check('quick', 'green', 'old');
-  await f.call('rollback', { repairIssue: 'MONO-424' });
-  await assert.rejects(f.call('outcome'), /merge not recorded in qa\/state.json; repeat merge/);
-  assert.equal((await f.call('merge')).state, 'merged', 'the rollback does not block repaying the debt');
-  assert.deepEqual([typeof f.savedRun().qaRevision, state(f).revision], ['number', 1]);
-  // Lost merge answer, then the QA recipe is removed: the existing state is still advanced.
-  const g = fixture(t); qaGate(g, 'MONO-423', H, { green: true });
-  g.mutate(s => { s.mergeLost = true; });
-  await assert.rejects(g.call('merge'), /connection reset/);
-  const cfg = JSON.parse(fs.readFileSync(g.config)); delete cfg.qa; fs.writeFileSync(g.config, JSON.stringify(cfg));
-  assert.equal((await g.call('merge')).state, 'merged');
-  assert.equal(state(g).revision, 1);
-  // A gated product with an invalid recipe gets the blocked answer it got before.
-  const h = fixture(t); const bad = JSON.parse(fs.readFileSync(h.config)); bad.qa.beforeMerge = true; delete bad.qa.start; fs.writeFileSync(h.config, JSON.stringify(bad));
-  const refused = await h.call('merge');
-  assert.deepEqual([refused.state, refused.qa], ['blocked', 'failed']); assert.match(refused.reason, /start is required/);
-});
-
-// MONO-529 Greptile on #405: repaying an owed state advance skips the QA and rollback checks but still does the landing
-// work of the merge (the main check here), before it answers merged.
-test('MONO-529 Greptile: repaying an owed advance still runs the landing check', async t => {
-  const f = fixture(t, [{ kind: 'pack' }]); qaGate(f, 'MONO-423', H, { green: true });
-  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.landing = { validation: { check: 'validate', timeoutSec: 1 } }; fs.writeFileSync(f.config, JSON.stringify(cfg));
-  let refuse = 1; const rename = fs.renameSync;
-  t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
-  await assert.rejects(f.call('merge'), /qa\/state.json not advanced/);
-  assert.deepEqual([f.read().merged, f.savedRun().qaRevision, f.savedRun().landing ?? null], [true, null, null]);
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.equal(typeof f.savedRun().qaRevision, 'number');
-  assert.equal(f.savedRun().landing.sha, M, 'the main check of the merge commit ran on the repaying call');
-});
-
-// MONO-529 Greptile on #405: GitHub's merge fact and the state advance come before the state mutex is released, so a
-// host state write tried while Deploy confirms the merge waits and cannot land a snapshot older than the advance.
-test('MONO-529 Greptile: the merge is confirmed and the state advanced under the state mutex', async t => {
-  const f = fixture(t); qaGate(f, 'MONO-423', H, { green: true });
-  const stateFile = path.join(f.root, 'qa/state.json'), stale = path.join(f.root, 'stale.json');
-  fs.copyFileSync(stateFile, stale);
-  f.mutate(s => { s.probeScript = probeScript; s.probeOnConfirm = { kind: 'state-write', root: f.root, source: stale, target: stateFile }; });
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.equal(f.read().confirmProbe, 'held', 'the state write tried during the confirmation was refused');
-  assert.equal(JSON.parse(fs.readFileSync(stateFile)).revision, 1);
-});
-
-// MONO-529 review 4: helpers for a project build whose final task is MONO-423 and whose earlier task MONO-500 merged.
-const ungatedConfig = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = false; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
-const qaCertOf = file => JSON.parse(JSON.parse(fs.readFileSync(file)).certificate.replace(/^mono-qa certificate\n/, ''));
-const writeCert = (file, value) => fs.writeFileSync(file, JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify(value) }));
-function projectBuild(f, gate) {
-  const dir = path.dirname(gate), build = [{ issue: 'MONO-423', head: H }, { issue: 'MONO-500', head: OLD }];
-  fs.writeFileSync(path.join(f.root, 'qa/state.json'), JSON.stringify({
-    tasks: { 'MONO-423': { head: H, project: 'p' }, 'MONO-500': { head: OLD, project: 'p' } },
-    projects: { p: { issues: [{ issue: 'MONO-423', head: H, statusType: 'started', mergedAt: null, labels: [] },
-      { issue: 'MONO-500', head: OLD, statusType: 'completed', mergedAt: '2026-11-01T00:00:00Z', labels: [] }] } } }));
-  const expected = { ...JSON.parse(fs.readFileSync(path.join(dir, 'task-expected.json'))), scope: 'project', project: 'p', build };
-  fs.writeFileSync(path.join(dir, 'project-expected.json'), JSON.stringify(expected));
-  writeCert(path.join(dir, 'project-report.json'), { ...qaCertOf(path.join(dir, 'task-report.json')), scope: 'project', project: 'p', build,
-    bugs: [{ id: 'B2', class: 'successor', why: 'copy', summary: 'project label typo' }] });
-}
-// A later refresh adds an unmerged task to the project: MONO-423 is no longer its final build.
-const addIssue = f => {
-  const file = path.join(f.root, 'qa/state.json'), state = JSON.parse(fs.readFileSync(file));
-  state.projects.p.issues.push({ issue: 'MONO-501', head: F, statusType: 'started', mergedAt: null, labels: [] });
-  state.tasks['MONO-501'] = { head: F, project: 'p' };
-  const copy = path.join(f.root, 'refresh.json'); fs.writeFileSync(copy, JSON.stringify(state));
-  const cli = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'state-write', '--root', f.root, '--file', copy, '--expect', String(state.revision ?? 0)], { encoding: 'utf8' });
-  assert.equal(cli.status, 0, cli.stderr);
-};
-const separateOf = rows => rows.map(row => `${row.scope}:${row.bug}`).sort();
-
-// MONO-529 review 4 (P1 2): a repeated merge never reclassifies a merged head's gate.json: a project successor of the
-// confirmed record stays after a refresh made the head task-only, ungated and after a lost merge answer alike.
-test('MONO-529 review 4: a merge retry keeps the finished rows of the confirmed gate.json', async t => {
-  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true }); ungatedConfig(f); projectBuild(f, gate);
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.deepEqual(separateOf(JSON.parse(fs.readFileSync(gate)).lists.separate), ['project:B2']);
-  addIssue(f);
-  assert.equal((await f.call('merge')).state, 'merged');
-  const kept = JSON.parse(fs.readFileSync(gate));
-  assert.deepEqual([separateOf(kept.lists.separate), kept.tester.scopes.project.finished], [['project:B2'], true]);
-  await f.call('prove');
-  assert.deepEqual(separateOf((await f.call('outcome')).qa.lists.separate), ['project:B2']);
-  // Gated: GitHub merged, the CLI lost the answer; a refresh lands before the retry.
-  const g = fixture(t), gated = qaGate(g, 'MONO-423', H, { green: true }); projectBuild(g, gated);
-  g.mutate(s => { s.mergeLost = true; });
-  await assert.rejects(g.call('merge'), /connection reset/);
-  assert.deepEqual(separateOf(JSON.parse(fs.readFileSync(gated)).lists.separate), ['project:B2']);
-  addIssue(g);
-  assert.equal((await g.call('merge')).state, 'merged');
-  const after = JSON.parse(fs.readFileSync(gated));
-  assert.deepEqual([after.state, separateOf(after.lists.separate)], ['passed', ['project:B2']]);
-  await g.call('prove');
-  assert.deepEqual(separateOf((await g.call('outcome')).qa.lists.separate), ['project:B2']);
-});
-
-// MONO-529 review 4 (P1 2): a report published between an ungated merge and its outcome reaches the outcome by itself.
-test('MONO-529 review 4: outcome picks up a report published after an ungated merge', async t => {
-  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true }); ungatedConfig(f);
-  const report = path.join(path.dirname(gate), 'task-report.json'), qaCert = qaCertOf(report);
-  qaCert.bugs = [{ id: 'S1', class: 'successor', why: 'copy', summary: 'label typo' }];
-  fs.rmSync(report);
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.equal(JSON.parse(fs.readFileSync(gate)).tester.state, 'waiting');
-  writeCert(report, qaCert);
-  await f.call('prove');
-  const out = await f.call('outcome');
-  assert.deepEqual([out.qa.tester, separateOf(out.qa.lists.separate)], ['passed', ['task:S1']]);
-});
-
-// MONO-529 review 4 (P1 3): a product without the tester or without the merge gate owes no state advance: an unwritable
-// qa/ (no SQLite mutex, no state write) neither keeps its run open nor blocks the next PR, as in 0.58.
-test('MONO-529 review 4: a disconnected or ungated product owes no state advance', async t => {
-  for (const variant of ['no-recipe', 'ungated']) {
-    const f = fixture(t), qa = path.join(f.root, 'qa');
-    fs.mkdirSync(qa, { recursive: true });
-    fs.writeFileSync(path.join(qa, 'state.json'), JSON.stringify({ tasks: { 'MONO-423': { head: H, project: null } }, projects: {} }));
-    if (variant === 'no-recipe') { const cfg = JSON.parse(fs.readFileSync(f.config)); delete cfg.qa; fs.writeFileSync(f.config, JSON.stringify(cfg)); }
-    fs.chmodSync(qa, 0o500);
-    try {
-      assert.equal((await f.call('merge')).state, 'merged', variant);
-      assert.equal(f.savedRun().qaRevision, undefined, variant);
-      assert.equal((await f.call('merge')).state, 'merged', variant);
-      await f.call('prove');
-      assert.equal((await f.call('outcome')).state, 'closed', variant);
-      // The next PR is not held by the earlier run.
-      f.request.head = F; f.request.issue = 'MONO-424'; f.request.certificate = cert(F, 'MONO-424');
-      f.mutate(s => { s.head = F; s.merge = FM; s.merged = false; s.checks[0].checkSuite.commit.oid = F;
-        s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }]; });
-      assert.equal((await f.call('merge')).state, 'merged', variant);
-    } finally { fs.chmodSync(qa, 0o700); }
-  }
-});
-
-// MONO-529 review 4 (P1 4): repaying an owed state advance accepts the recorded merge after the deploy block changed.
-test('MONO-529 review 4: an owed advance is repaid after a change of the deploy block', async t => {
-  const f = fixture(t); qaGate(f, 'MONO-423', H, { green: true });
-  let refuse = 1; const rename = fs.renameSync;
-  t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
-  await assert.rejects(f.call('merge'), /qa\/state.json not advanced/);
-  assert.equal(f.savedRun().qaRevision, null);
-  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.deploy.targets[0].paths = ['src/**', 'lib/**']; fs.writeFileSync(f.config, JSON.stringify(cfg));
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.equal(typeof f.savedRun().qaRevision, 'number');
-  // Every other command of the run still refuses the changed block.
-  await assert.rejects(f.call('prove'), /run\/config identity changed/);
-});
-
-// MONO-529 review 4 (Codex on part 5): the outcome reads a late project report on the host state of the merge, so a
-// refresh that later added a task to the project does not hide its successor; a gate.json that cannot be read is never
-// replaced by a retry.
-test('MONO-529 review 4: a late project report reaches the outcome after a refresh; an unreadable gate.json stays', async t => {
-  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true }); ungatedConfig(f); projectBuild(f, gate);
-  const report = path.join(path.dirname(gate), 'project-report.json'), saved = fs.readFileSync(report);
-  fs.rmSync(report);
-  assert.equal((await f.call('merge')).state, 'merged');
-  assert.equal(JSON.parse(fs.readFileSync(gate)).tester.scopes.project.state, 'waiting');
-  fs.writeFileSync(report, saved); addIssue(f);
-  await f.call('prove');
-  assert.deepEqual(separateOf((await f.call('outcome')).qa.lists.separate), ['project:B2']);
-  const g = fixture(t), other = qaGate(g, 'MONO-423', H, { green: true }); ungatedConfig(g); projectBuild(g, other);
-  assert.equal((await g.call('merge')).state, 'merged');
-  const before = fs.readFileSync(other, 'utf8'); fs.writeFileSync(other, before.slice(0, 10));
-  addIssue(g);
-  assert.equal((await g.call('merge')).state, 'merged');
-  assert.equal(fs.readFileSync(other, 'utf8'), before.slice(0, 10), 'the unreadable record is left for the host to repair');
-});
-
-// Greptile on #407: with both reports still missing at the merge, a refresh and a repeated merge keep the host state
-// of the merge as the basis, so the late project report still reaches the outcome.
-test('MONO-529 review 4: a repeated merge before any report keeps the merge basis for the late project report', async t => {
-  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true }); ungatedConfig(f); projectBuild(f, gate);
-  const dir = path.dirname(gate), files = ['task-report.json', 'project-report.json'].map(name => path.join(dir, name));
-  const saved = files.map(file => fs.readFileSync(file)); files.forEach(file => fs.rmSync(file));
-  assert.equal((await f.call('merge')).state, 'merged');
-  addIssue(f);
-  assert.equal((await f.call('merge')).state, 'merged');
-  files.forEach((file, index) => fs.writeFileSync(file, saved[index]));
-  await f.call('prove');
-  assert.deepEqual(separateOf((await f.call('outcome')).qa.lists.separate), ['project:B2']);
 });
 
 // MONO-532: the settings lock every settings write takes is held from the last settings read through `gh pr merge`,
@@ -3405,38 +2705,26 @@ test('MONO-1103 Astra blocker 5: manual release with targets pack+none stays ope
   }
 });
 
-test('MONO-1132 full merge -> local -> outcome chain passes under QA gate without manual Ship certificate and rejects tampered qaAdmission', async t => {
-  const f = fixture(t, [localRelease], { legacyQa: false });
-  releasePublication(f);
-  const expectedFile = path.join(f.root, 'qa', f.request.issue, f.request.head, 'task-expected.json');
-  const savedExpected = readJson(expectedFile);
-  delete savedExpected.shipCertificate;
-  savedExpected.ship = { issue: f.request.issue, head: f.request.head, pr: 1, repo: f.request.repo };
-  fs.writeFileSync(expectedFile, JSON.stringify(savedExpected, null, 2));
+test('MONO-1132 full merge -> local -> outcome chain passes under QA gate without manual Ship certificate', async t => {
+  const f = fixture(t, [localRelease]);
+  const cfg = readJson(f.config); cfg.qa.beforeMerge = true; atomicJson(f.config, cfg);
+  registerRisk(f.root, f.request.issue, 'risky');
+  const claim = qaClaim(f.request.issue, f.request.head);
 
   // Merge using PR-based Ship report (no manual certificate).
   const merged = await f.call('merge', {
     certificate: undefined,
     pr: 1,
     prReport: { repo: f.request.repo, pr: 1, head: f.request.head, issue: f.request.issue },
+    qa: claim,
   });
   assert.equal(merged.state, 'merged');
   const savedRun = f.savedRun();
   assert.deepEqual(savedRun.qaAdmission.ship, { issue: f.request.issue, head: f.request.head, pr: 1, repo: f.request.repo });
+  assert.deepEqual(savedRun.qaAdmission.qa, claim);
   assert.equal(savedRun.qaAdmission.shipCertificate, undefined);
 
-  // Tampering saved qaAdmission to foreign PR or foreign repo blocks post-merge release admission.
-  f.editRun(run => { run.qaAdmission.ship = { ...run.qaAdmission.ship, pr: 99 }; });
-  const badPr = await f.call('local', { certificate: undefined, pr: undefined });
-  assert.equal(badPr.state, 'blocked');
-  assert.match(badPr.reason, /PR number mismatch/);
-  f.editRun(run => { run.qaAdmission.ship = { ...run.qaAdmission.ship, pr: 1, repo: 'other/repo' }; });
-  const badRepo = await f.call('local', { certificate: undefined, pr: undefined });
-  assert.equal(badRepo.state, 'blocked');
-  assert.match(badRepo.reason, /repository mismatch/);
-
-  // Restoring canonical qaAdmission lets post-merge local -> outcome succeed without certificate or pr in request.
-  f.editRun(run => { run.qaAdmission.ship = { issue: f.request.issue, head: f.request.head, pr: 1, repo: f.request.repo }; });
+  // Post-merge local -> outcome succeeds without certificate or pr in request.
   const local = await f.call('local', { certificate: undefined, pr: undefined });
   assert.equal(local.state, 'proven');
   assert.equal((await f.call('check', { certificate: undefined, pr: undefined, kind: 'scenario', result: 'green', id: M, surface: 'local', attempt: 1 })).state, 'recorded');
@@ -3444,52 +2732,24 @@ test('MONO-1132 full merge -> local -> outcome chain passes under QA gate withou
   assert.equal(out.outcome, 'выкатили и проверили');
 });
 
-test('MONO-1132 round 2: open 0.80.0 deploy finishes local -> outcome with mixed-case repo, preserves original spelling, and rejects foreign PR URL', async t => {
-  const f = fixture(t, [localRelease], { legacyQa: false });
-  releasePublication(f);
+test('MONO-1132 round 2: open deploy finishes local -> outcome with mixed-case repo and preserves original spelling', async t => {
+  const f = fixture(t, [localRelease]);
+  const cfg = readJson(f.config); cfg.qa.beforeMerge = true; atomicJson(f.config, cfg);
+  registerRisk(f.root, f.request.issue, 'risky');
   f.request.repo = 'Test/Product';
   const legacyCert = cert(f.request.head, f.request.issue); // lowercase https://github.com/test/product/pull/1
-  const expectedFile = path.join(f.root, 'qa', f.request.issue, f.request.head, 'task-expected.json');
-  const savedExpected = readJson(expectedFile);
-  savedExpected.shipCertificate = legacyCert;
-  fs.writeFileSync(expectedFile, JSON.stringify(savedExpected, null, 2));
+  const claim = qaClaim(f.request.issue, f.request.head);
 
   // Merge under mixed-case repo against lowercase certificate URL; original spelling 'Test/Product' is preserved.
-  const merged = await f.call('merge', { certificate: legacyCert });
+  const merged = await f.call('merge', { certificate: legacyCert, qa: claim });
   assert.equal(merged.state, 'merged');
   assert.equal(f.savedRun().repo, 'Test/Product');
   assert.equal(f.savedRun().qaAdmission.ship.repo, 'Test/Product');
 
-  // Simulate an open 0.80.0 deploy run on disk (only qaAdmission.shipCertificate in lowercase, no qaAdmission.ship).
+  // Simulate an open 0.80.0 deploy run on disk (shipCertificate only, lowercase URL) -> local -> check -> outcome succeeds.
   f.editRun(run => {
     delete run.qaAdmission.ship;
     run.qaAdmission.shipCertificate = legacyCert;
-  });
-
-  // Foreign repo or foreign PR specified as PR URL in qaAdmission is blocked.
-  f.editRun(run => {
-    run.qaAdmission = {
-      ship: { issue: f.request.issue, head: f.request.head, pr: 'https://github.com/other/product/pull/1' },
-      state: run.qaAdmission.state,
-    };
-  });
-  const badUrlRepo = await f.call('local', { certificate: undefined, pr: undefined });
-  assert.equal(badUrlRepo.state, 'blocked');
-  assert.match(badUrlRepo.reason, /repository mismatch/);
-
-  f.editRun(run => {
-    run.qaAdmission = {
-      ship: { issue: f.request.issue, head: f.request.head, pr: 'https://github.com/test/product/pull/99' },
-      state: run.qaAdmission.state,
-    };
-  });
-  const badUrlPr = await f.call('local', { certificate: undefined, pr: undefined });
-  assert.equal(badUrlPr.state, 'blocked');
-  assert.match(badUrlPr.reason, /PR number mismatch/);
-
-  // Restore open 0.80.0 qaAdmission (shipCertificate only, lowercase URL) -> local -> check -> outcome succeeds and preserves 'Test/Product'.
-  f.editRun(run => {
-    run.qaAdmission = { shipCertificate: legacyCert, state: run.qaAdmission.state };
   });
   const local = await f.call('local', { certificate: undefined, pr: undefined });
   assert.equal(local.state, 'proven');
@@ -3934,18 +3194,6 @@ test('MONO-1135 deploy merge gates only risky non-release tasks and stays consis
   const out = await risky.call('outcome');
   assert.equal(out.state, 'closed');
   assert.equal(out.qa.state, 'passed');
-  assert.deepEqual(out.qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
-
-  // Ordinary task with a pass run on request still delivers its lists via ungatedTester.
-  const withPass = fixture(t);
-  qaGate(withPass, 'MONO-423', H, { green: true });
-  registerRisk(withPass.root, 'MONO-423', 'standard');
-  assert.equal((await withPass.call('merge')).state, 'merged');
-  await withPass.call('prove');
-  const passOut = await withPass.call('outcome');
-  assert.equal(passOut.qa.state, 'not-connected');
-  assert.equal(passOut.qa.tester, 'passed');
-  assert.deepEqual(passOut.qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
 
   // Unattended, a failure already recorded on this head holds an ordinary task and stays recorded; a green pass frees it.
   const failed = fixture(t);
@@ -4114,7 +3362,6 @@ test('MONO-1329 honest QA: QA passed on Ship commit A never marks merged descend
   assert.equal(merged.qa?.state, 'unverified');
   assert.equal(merged.qa?.shipQaRecorded, true);
   assert.match(merged.qa?.reason ?? '', new RegExp(`Ship ${H}.*${F}`, 'u'));
-  assert.equal(readJson(path.join(f.root, 'qa/state.json')).tasks['MONO-423'].head, F);
 
   assert.equal((await f.call('check', { target: 0, surface: 'none', kind: 'scenario', attempt: 1, id: M, result: 'green', observed: M })).state, 'recorded');
   const out = await f.call('outcome');
@@ -5204,73 +4451,6 @@ test('MONO-1395: timed-out status reports command, elapsed time, limit, and read
   }
 });
 
-test('MONO-1392 deploy outcome reports qa.tester: none when mono:qa did not run, keeps real passed/failed and merge gate unchanged', async t => {
-  const proveVerified = async f => {
-    await f.prove();
-    await f.check('quick', 'green', 'new', 'browser', 1);
-    await f.check('scenario', 'green', 'new', 'browser', 1);
-  };
-
-  // 1. qa/state.json exists without this task -> outcome says qa.tester: none (finished: false), no "failed" anywhere.
-  {
-    const f = fixture(t);
-    atomicJson(path.join(f.root, 'qa/state.json'), { tasks: {}, projects: {}, revision: 1 });
-    assert.equal((await f.call('merge')).state, 'merged');
-    const saved = readJson(path.join(f.root, 'qa/MONO-423', H, 'gate.json'));
-    assert.deepEqual([saved.state, saved.tester.state, saved.tester.finished], ['not-connected', 'none', false]);
-    await proveVerified(f);
-    const out = await f.call('outcome');
-    assert.equal(out.state, 'closed');
-    assert.equal(out.outcome, 'выкатили и проверили');
-    assert.equal(out.qa.state, 'not-connected');
-    assert.equal(out.qa.tester, 'none');
-    assert.deepEqual(out.qa.lists, { passed: [], holding: [], polish: [], standGap: [], separate: [] });
-    assert.equal(JSON.stringify(out).includes('failed'), false, JSON.stringify(out));
-  }
-
-  // 2. Real failed mono:qa pass on ungated merge -> outcome still reports qa.tester: failed and holding items.
-  {
-    const f = fixture(t);
-    const gatePath = qaGate(f, 'MONO-423', H, { green: false });
-    const reportPath = path.join(path.dirname(gatePath), 'task-report.json');
-    const qaCert = qaCertOf(reportPath);
-    qaCert.verdict = 'failed';
-    writeCert(reportPath, qaCert);
-    const cfg = readJson(f.config); cfg.qa.beforeMerge = false; atomicJson(f.config, cfg);
-    assert.equal((await f.call('merge')).state, 'merged');
-    await proveVerified(f);
-    const out = await f.call('outcome');
-    assert.equal(out.qa.state, 'not-connected');
-    assert.equal(out.qa.tester, 'failed');
-    assert.deepEqual(out.qa.scopes, { task: 'failed' });
-    assert.deepEqual(out.qa.lists.holding.map(row => row.item).sort(), ['A-TOPUP', 'V-BALANCE']);
-  }
-
-  // 3. Real passed mono:qa pass on ungated merge -> outcome still reports qa.tester: passed and lists.
-  {
-    const f = fixture(t);
-    qaGate(f, 'MONO-423', H, { green: true });
-    const cfg = readJson(f.config); cfg.qa.beforeMerge = false; atomicJson(f.config, cfg);
-    assert.equal((await f.call('merge')).state, 'merged');
-    await proveVerified(f);
-    const out = await f.call('outcome');
-    assert.equal(out.qa.state, 'not-connected');
-    assert.equal(out.qa.tester, 'passed');
-    assert.deepEqual(out.qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
-  }
-
-  // 4. Gated risky merge with qa/state.json missing this task still blocks merge.
-  {
-    const f = fixture(t);
-    const cfg = readJson(f.config); cfg.qa.beforeMerge = true; atomicJson(f.config, cfg);
-    registerRisk(f.root, 'MONO-423', 'risky');
-    atomicJson(path.join(f.root, 'qa/state.json'), { tasks: {}, projects: {}, revision: 1 });
-    const refused = await f.call('merge');
-    assert.deepEqual([refused.state, refused.qa], ['blocked', 'failed']);
-    assert.equal(f.read().merged, false);
-  }
-});
-
 test('MONO-1401: local rollback to the same new version explains missing baseline; normal rollback keeps old message', async t => {
   const local = { kind: 'local', paths: ['src/**'], command: 'node local.mjs', check: 'node health.mjs' };
 
@@ -5321,34 +4501,6 @@ test('MONO-1401: local rollback to the same new version explains missing baselin
     assert.equal(f.read().local.processCommit, OLD);
     assert.equal(fs.existsSync(f.rbFile()), false);
   }
-});
-
-test('MONO-1418: closed green pass merges with live debt in merge and outcome, never stored in gate.json', async t => {
-  const deploy = fixture(t, [web], { legacyQa: false });
-  const f = writeQaFixtureInputs({ root: deploy.root, issue: deploy.request.issue, head: H, base: OLD });
-  const config = readJson(deploy.config); config.qa = f.config.qa; atomicJson(deploy.config, config);
-  const open1 = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: f.mainVideo });
-  writeFixtureVideo(f.mainVideo);
-  publishPassFile({ ...f, part: 'report', bytes: Buffer.from(JSON.stringify(fixtureReport(f, open1)) + '\n') });
-  assert.equal(settlePass(f).action, 'closed');
-  const merged = await deploy.call('merge');
-  assert.equal(merged.state, 'merged', JSON.stringify(merged));
-  assert.match(merged.qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
-  assert.deepEqual([readJson(path.join(f.dir, 'gate.json')).state, readJson(path.join(f.dir, 'gate.json')).publicationPending], ['passed', undefined]);
-  deploy.mutate(s => { s.domain = s.deployments.new; });
-  assert.equal((await deploy.call('prove')).state, 'proven');
-  await deploy.check('quick', 'green'); await deploy.check('scenario', 'green');
-  assert.match((await deploy.call('outcome')).qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
-  const bodyFile = path.join(f.root, 'comment-readback.md'), downloadedFile = path.join(f.root, 'download.mp4');
-  fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: open1.launch.id }));
-  fs.copyFileSync(f.mainVideo, downloadedFile);
-  confirmQaPublication({ ...f, launchId: open1.launch.id, commentId: 'g1-c', bodyFile, attachmentId: 'g1-a', downloadedFile });
-  const afterConfirm = await deploy.call('outcome');
-  assert.deepEqual([afterConfirm.state, afterConfirm.qaPublicationPending, afterConfirm.publicationPending], ['closed', undefined, undefined]);
-  assert.equal((await deploy.call('merge')).qaPublicationPending, undefined);
-  fs.unlinkSync(path.join(f.dir, 'task-publication.json'));
-  assert.match((await deploy.call('merge')).qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
-  assert.match((await deploy.call('outcome')).qaPublicationPending ?? '', /отчёт тестировщика или видео ещё не опубликованы/);
 });
 
 test('MONO-1480: deploy merge uses risk from orchestrator request without workers.json, enforces stricter risk, and keeps legacy and missing-risk behavior', async t => {
@@ -5531,24 +4683,10 @@ test('MONO-1480 R3-2: saved risky refusal applies to issue+SHA across PRs withou
   assert.equal(otherIssue.tester, 'риск задачи не записан, тестировщик проверит её в выпуске');
 });
 
-test('MONO-1495 & MONO-1485: qa.mjs prepare risk reaches deploy merge; false packRelease and missing pins fail closed', async t => {
+test('MONO-1485: false packRelease and missing or tampered pins fail closed', async t => {
   const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
-  const qaCli = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
 
-  // 1. MONO-1495 #1: qa.mjs prepare --risk risky records risk in gate.json so deploy.mjs merge without --risk still blocks.
-  const f1 = fixture(t); enableQa(f1);
-  const prep = spawnSync(process.execPath, [
-    qaCli, 'prepare', '--root', f1.root, '--config', f1.config, '--issue', 'MONO-423', '--head', H, '--pr', '1', '--risk', 'risky',
-  ], { encoding: 'utf8' });
-  assert.equal(prep.status, 1, prep.stderr);
-  const preparedGate = JSON.parse(fs.readFileSync(path.join(f1.root, 'qa', 'MONO-423', H, 'gate.json'), 'utf8'));
-  assert.equal(preparedGate.risk, 'risky');
-  const blockedAfterPrepare = await f1.call('merge');
-  assert.equal(blockedAfterPrepare.state, 'blocked');
-  assert.equal(blockedAfterPrepare.qa, 'waiting');
-  assert.equal(f1.read().merged, false);
-
-  // 2. MONO-1480 #1: false packRelease: true cannot bypass risky QA on a non-pack product or after a non-release risky refusal.
+  // 1. MONO-1480 #1: false packRelease: true cannot bypass risky QA on a non-pack product or after a non-release risky refusal.
   const nonPack = fixture(t); enableQa(nonPack);
   const nonPackRes = await nonPack.call('merge', { risk: 'risky', packRelease: true });
   assert.equal(nonPackRes.state, 'blocked');
@@ -5560,7 +4698,7 @@ test('MONO-1495 & MONO-1485: qa.mjs prepare risk reaches deploy merge; false pac
   assert.equal(afterFalseRelease.state, 'blocked');
   assert.equal(afterFalseRelease.qa, 'waiting');
 
-  // 3. MONO-1480 #2: missing or tampered pins.json (with digest) fails closed in deploy merge (blocks instead of losing risk).
+  // 2. MONO-1480 #2: missing or tampered pins.json (with digest) fails closed in deploy merge (blocks instead of losing risk).
   const pinned = fixture(t); enableQa(pinned);
   const pinsFile = path.join(pinned.root, 'dispatch', 'MONO-423-a1', 'pins.json');
   fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
@@ -5581,34 +4719,12 @@ test('MONO-1495 & MONO-1485: qa.mjs prepare risk reaches deploy merge; false pac
   assert.equal(pinned.read().merged, false);
 });
 
-test('MONO-1485 R1: P1 #1 relative prepare --root . reaches deploy merge and corrupt gate.json fails closed', async t => {
+test('MONO-1485 R1: corrupt gate.json fails closed in deploy merge', async t => {
   const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
-  const qaCli = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
-
-  // Relative --root . in qa.mjs prepare must still persist risk in gate.json for deploy merge with absolute root.
-  const f1 = fixture(t); enableQa(f1);
-  const prep = spawnSync(process.execPath, [
-    qaCli, 'prepare', '--root', '.', '--config', f1.config, '--issue', 'MONO-423', '--head', H, '--pr', '1', '--risk', 'risky',
-  ], { cwd: f1.root, encoding: 'utf8' });
-  assert.equal(prep.status, 1, prep.stderr);
-  const gatePath = path.join(f1.root, 'qa', 'MONO-423', H, 'gate.json');
-  assert.equal(fs.existsSync(gatePath), true, 'relative --root . must still write gate.json');
-  assert.equal(JSON.parse(fs.readFileSync(gatePath, 'utf8')).risk, 'risky');
-  const blocked = await f1.call('merge');
-  assert.equal(blocked.state, 'blocked');
-  assert.equal(blocked.qa, 'waiting');
-  assert.equal(f1.read().merged, false);
-
-  // Corrupt gate.json must fail closed in both qa.mjs prepare and deploy.mjs merge (never treated as no-risk).
   const f2 = fixture(t); enableQa(f2);
   const badGate = path.join(f2.root, 'qa', 'MONO-423', H, 'gate.json');
   fs.mkdirSync(path.dirname(badGate), { recursive: true });
   fs.writeFileSync(badGate, '{ corrupt json');
-  const prepBad = spawnSync(process.execPath, [
-    qaCli, 'prepare', '--root', f2.root, '--config', f2.config, '--issue', 'MONO-423', '--head', H, '--pr', '1', '--risk', 'risky',
-  ], { encoding: 'utf8' });
-  assert.equal(prepBad.status, 1);
-  assert.match(prepBad.stderr, /gate\.json|unreadable/i);
   await assert.rejects(f2.call('merge'), /gate\.json|unreadable/i);
   assert.equal(f2.read().merged, false);
 });
@@ -5817,14 +4933,11 @@ test('MONO-1485 R2: P1 #2 pack release requires modified VERSION > base and matc
 
 test('MONO-1485 R2: P1 #3 risk survives new head commit while QA verdict stays bound to checked commit', async t => {
   const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
-  const qaCli = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
   const f = fixture(t); enableQa(f);
 
-  // Prepare risky on head H -> fails waiting for QA and records risk.
-  const prep = spawnSync(process.execPath, [
-    qaCli, 'prepare', '--root', f.root, '--config', f.config, '--issue', 'MONO-423', '--head', H, '--pr', '1', '--risk', 'risky',
-  ], { encoding: 'utf8' });
-  assert.equal(prep.status, 1);
+  // First risky merge attempt on head H fails waiting for QA and records issue risk.
+  const first = await f.call('merge', { risk: 'risky' });
+  assert.deepEqual([first.state, first.qa], ['blocked', 'waiting']);
 
   // Pass QA on H, then move PR to a new head F: risk MUST survive onto F, and QA from H must NOT pass F.
   qaGate(f, 'MONO-423', H, { green: true });
@@ -5836,6 +4949,9 @@ test('MONO-1485 R2: P1 #3 risk survives new head commit while QA verdict stays b
   const blockedOnF = await f.call('merge', { head: F, certificate: cert(F) });
   assert.equal(blockedOnF.state, 'blocked');
   assert.ok(['waiting', 'failed'].includes(blockedOnF.qa), `expected waiting/failed on new head F, got ${blockedOnF.qa}`);
+  assert.equal(f.read().merged, false);
+  const blockedWrongClaim = await f.call('merge', { head: F, certificate: cert(F), qa: qaClaim('MONO-423', H) });
+  assert.deepEqual([blockedWrongClaim.state, blockedWrongClaim.qa], ['blocked', 'failed']);
   assert.equal(f.read().merged, false);
 });
 
@@ -5915,9 +5031,8 @@ test('MONO-1485 R2: P2 #9 real #1127 greptile-status comment passes while P0-P3 
   }
 });
 
-test('MONO-1485 R2: P2 #10/#11/#12/#13 closed rules reason, anonymous CHANGES_REQUESTED, invalid stored risk, and prepare release persistence', async t => {
+test('MONO-1485 R2: P2 #10/#11/#12 closed rules reason, anonymous CHANGES_REQUESTED, and invalid stored risk', async t => {
   const enableQa = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
-  const qaCli = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
 
   // P2 #10: closed rules (403) + no checks gives actionable message to add check or merge manually in GitHub.
   const closedRules = fixture(t);
@@ -5938,33 +5053,4 @@ test('MONO-1485 R2: P2 #10/#11/#12/#13 closed rules reason, anonymous CHANGES_RE
   fs.mkdirSync(path.dirname(gatePath), { recursive: true });
   fs.writeFileSync(gatePath, JSON.stringify({ issue: 'MONO-423', head: H, risk: 'urgent', state: 'waiting' }));
   await assert.rejects(badRisk.call('merge'), /invalid .*risk.*urgent/i);
-
-  // P2 #13: qa.mjs prepare --risk risky --release records both risk and release:true, and Deploy still confirms release on PR.
-  const relPrep = fixture(t, [{ kind: 'pack' }]); enableQa(relPrep);
-  const prep = spawnSync(process.execPath, [
-    qaCli, 'prepare', '--root', relPrep.root, '--config', relPrep.config, '--issue', 'MONO-423', '--head', H, '--pr', '1', '--risk', 'risky', '--release',
-  ], { encoding: 'utf8' });
-  assert.equal(prep.status, 0, prep.stderr);
-  const savedGate = JSON.parse(fs.readFileSync(path.join(relPrep.root, 'qa', 'MONO-423', H, 'gate.json'), 'utf8'));
-  assert.equal(savedGate.risk, 'risky');
-  assert.equal(savedGate.release, true);
-  // Without real VERSION bump on PR, Deploy refuses even though prepare recorded release:true.
-  const fakeMerge = await relPrep.call('merge', { packRelease: true });
-  assert.equal(fakeMerge.state, 'blocked');
-  assert.equal(relPrep.read().merged, false);
-  // With real VERSION bump + matching plugin.jsons on PR, Deploy confirms release and merges.
-  relPrep.mutate(s => {
-    s.files = [{ filename: 'VERSION', status: 'modified', patch: '-0.1.0\n+0.2.0' }];
-    s.contentsByRef = {
-      [M]: { VERSION: '0.1.0\n' },
-      main: { VERSION: '0.1.0\n' },
-      [H]: {
-        VERSION: '0.2.0\n',
-        '.claude-plugin/plugin.json': JSON.stringify({ name: 'mono', version: '0.2.0' }),
-        '.codex-plugin/plugin.json': JSON.stringify({ name: 'mono', version: '0.2.0' }),
-      },
-    };
-  });
-  const realMerge = await relPrep.call('merge', { packRelease: true });
-  assert.equal(realMerge.state, 'merged');
 });

@@ -9,8 +9,22 @@ import { fileURLToPath } from 'node:url';
 import { EXIT, configRequest, grant, hold, request, listTickets, databaseFile, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit, statusLines, startTrial, endTrial, summarize, trialSummary } from './sim-seats.mjs';
 import { atomicJson, processStartEpoch } from './runtime.mjs';
 import { productId } from './settings.mjs';
-import { writeHostState, advanceHostState } from './qa-gate.mjs';
-import { progressFile } from './qa-progress.mjs';
+
+const progressFile = (root, issue, head, scope = 'task') => path.join(root, 'qa', issue, head, `${scope}-progress.json`);
+const writeHostState = (root, value) => {
+  const file = path.join(root, 'qa/state.json');
+  const next = { ...value, revision: (value.revision ?? 0) + 1 };
+  atomicJson(file, next);
+  return { file, revision: next.revision };
+};
+const advanceHostState = (root, { issue, head }) => {
+  const file = path.join(root, 'qa/state.json');
+  const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (state.tasks?.[issue]) state.tasks[issue].head = head;
+  state.revision = (state.revision ?? 0) + 1;
+  atomicJson(file, state);
+  return state.revision;
+};
 
 const screenCheckRequestFile = (root, issue, attempt) => path.join(root, 'consumed', `${issue}-a${attempt}`, 'screen-check-request.json');
 function writeScreenCheckRequest(root, issue, attempt, { head, collectionId, pins, now = new Date().toISOString() }) {
