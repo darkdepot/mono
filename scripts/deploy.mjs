@@ -19,6 +19,7 @@ import { readAndValidateReleaseRecord, verifyPackRelease } from './pack-release.
 import { defaultReleasesRoot, readCurrentRelease } from './pack-releases.mjs';
 import { check as landingCheck, readCommitCheckRuns, evaluateNamedCheckRuns } from './orchestrator/landing-guard.mjs';
 import { sweepQaWorkspaces } from './qa-workspace.mjs';
+import { releaseMergedWorktrees } from './merged-worktrees.mjs';
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const need = (ok, message) => { if (!ok) throw new Error(`deploy: ${message}`); };
@@ -689,6 +690,26 @@ export async function runDeploy(command, request, clock = {}) {
               reason: `error: ${String(error?.message ?? error).replace(/\s+/g, ' ').trim()}`,
               files: 0,
               bytes: 0,
+            })}\n`, { mode: 0o600 });
+          } catch {}
+        }
+        try {
+          releaseMergedWorktrees({
+            root: request.root,
+            repo: request.repo,
+            worktree: request.worktree,
+            issue: run.issue,
+            defaultBranch: mergePr?.base?.ref,
+          });
+        } catch (error) {
+          try {
+            fs.appendFileSync(path.join(request.root, 'cleanup.jsonl'), `${JSON.stringify({
+              at: new Date().toISOString(),
+              kind: 'worktree',
+              issue: run.issue ?? null,
+              path: null,
+              action: 'keep',
+              reason: `error: ${String(error?.message ?? error).replace(/\s+/g, ' ').trim()}`,
             })}\n`, { mode: 0o600 });
           } catch {}
         }
