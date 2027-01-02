@@ -209,8 +209,7 @@ A product with a QA recipe and `qa.beforeMerge` enabled must supply the release
 Issue key. The install finds its unique Deploy record and requires its merge
 to be the last change to `VERSION` on the tag's first-parent history. When the
 release is in tester mode `gate`, admission uses the Deploy record's build and
-Ship PR binding (or legacy Ship certificate). For an older record without either, pass
-`--ship-certificate FILE` with the real Ship certificate for that head.
+QA result (`qaAdmission.qa` or a legacy `mono-qa certificate` on disk).
 Proceed after `admitted`. A `stopped` result leaves the installed versions
 as observed and the Deploy run open. Restore the required evidence and rerun the check.
 An unreadable command from a live process of the installing user makes admission wait unless a second snapshot confirms that PID and start time have disappeared. A Codex plugin-list read scopes to the queried marketplace (`--marketplace <name>`, falling back to the unscoped list if unsupported) with a 300 s timeout and retries a timeout once.

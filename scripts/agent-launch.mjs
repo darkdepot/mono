@@ -17,7 +17,6 @@ import { claudeLoginFailure } from './claude-login.mjs';
 import { checkSettingsModels, isNativeRoute, modelMismatch } from './login-preflight.mjs';
 import { atomicJson, BOUND_PACK_ENV, boundPackRoot, engineFamily, isMain, modelFamily, processStart, processStartEpoch, processTable, redactEnvSecrets, redactError, redactSecrets, SECRET_FORMATS, SHORT_CLAUDE_MODEL, stderrInfraCause, streamFailureCause, codexTurnFailed, wholeConfigRole } from './runtime.mjs';
 import { hostGroupState, stopHostGroup } from './host-verification.mjs';
-import { qaPublicationPrompt } from './qa-publication.mjs';
 import { hostKind, wbName, processBudget, workbenchClient } from './workbench-host.mjs';
 import { isPluginRole, PLUGIN_ROLES } from './workbench-roles.mjs';
 import { checkLaunch, after } from './workbench.mjs';
@@ -815,33 +814,6 @@ const codexErrors = programErrors('Codex');
 
 const parseLog = text => text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 
-export function verifyClaudeQaLog(log, agentId, launch, reconcile = false, budget) {
-  const route = { role: 'qa', engine: 'claude', model: launch.model, effort: launch.effort };
-  if (!agentId) reject(route.role, route, 'нет id запущенного помощника Claude');
-  let events;
-  try {
-    events = parseLog(fs.readFileSync(log, 'utf8'));
-    if (events.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw new Error('invalid session event');
-  } catch { reject(route.role, route, 'журнал запущенного помощника Claude прочитать не удалось'); }
-  const verified = verifyAgentModel(events, route, { native: true, agentId });
-  if (launch.workbench || wbName(launch.agent)) {
-    const workbench = after({ name: launch.agent, session: verified.session, agent: agentId, log, launch, reconcile }, budget);
-    if (workbench.summaries) verified.summaries = workbench.summaries;
-  }
-  const marker = `mono-qa launch: ${launch.id}`;
-  const launched = events.some(row => {
-    if (row.type !== 'user' || row.agentId !== agentId || sessionId(row) !== verified.session) return false;
-    const content = row.message?.content;
-    const texts = Array.isArray(content) ? content.filter(part => part?.type === 'text').map(part => part.text) : [content];
-    return texts.some(text => typeof text === 'string' && text.split(/\r?\n/u, 1)[0] === marker);
-  });
-  if (!launched) reject(route.role, route, 'в задании помощника нет id текущего запуска');
-  const pluginRole = isPluginRole(launch.agent) ? PLUGIN_ROLES[launch.agent] : null;
-  const pinnedEffort = pluginRole ? pluginRoleDefaults(pluginRole).effort : launch.effort;
-  const effort = verified.effort ?? (pinnedEffort === launch.effort ? launch.effort : null);
-  return { ...verified, effort };
-}
-
 function redactJournal(text, env = process.env, route = null) {
   return redactEnvSecrets(text, env, route);
 }
@@ -899,43 +871,6 @@ function verifyCodexExecution(result, route, log, env = process.env) {
     return { ...proof, session, transcript, events };
   }
   return { model: UNCONFIRMED, effort: UNCONFIRMED, session, events };
-}
-
-export function prepareCodexQa(_route, { temp } = {}) {
-  return { env: hostCodexEnvironment(temp) };
-}
-
-export function runCodexQa(route, { env, output, log, prompt, timeout }) {
-  const runEnv = env ?? hostCodexEnvironment();
-  const args = [...codexArguments(route), '--cd', output, '-'];
-  const result = spawnSync('codex', args, { cwd: output, env: runEnv, input: prompt, encoding: 'utf8',
-    timeout, maxBuffer: 16 * 1024 * 1024 });
-  fs.writeFileSync(log, redactJournal(result.stdout ?? '', runEnv, route), { flag: 'wx', mode: 0o600 });
-  const { events, ...proof } = verifyCodexExecution(result, route, log, runEnv);
-  return proof;
-}
-
-export async function runCodexQaPublication(turn, temp, lockFd) {
-  const { dir, launch } = turn;
-  const env = hostCodexEnvironment(temp);
-  const command = ['codex', ...codexArguments({ model: launch.model, effort: launch.effort }), '-'];
-  // The native Codex entry point can close extra descriptors during execve.
-  const script = fileURLToPath(new URL('./qa-publication-supervisor.mjs', import.meta.url));
-  const supervisor = spawn(process.execPath, [script, ...command], {
-    cwd: dir, env, detached: true, stdio: ['pipe', 'pipe', 'ignore', lockFd],
-  });
-  let cause = '';
-  supervisor.stdout.setEncoding('utf8').on('data', chunk => { cause += chunk; });
-  supervisor.stdin.on('error', () => {});
-  const closed = once(supervisor, 'close');
-  supervisor.stdin.end(qaPublicationPrompt(turn, { codex: true }));
-  const [code, signal] = await closed;
-  if (code !== 0) {
-    const reasons = { ...codexErrors, auth: 'Codex не авторизован', config: 'Codex не принял конфигурацию публикации',
-      spawn: 'не удалось запустить Codex', timeout: 'истёк срок хода публикации Codex' };
-    const reason = Object.hasOwn(reasons, cause) ? reasons[cause] : `ход публикации Codex завершился с ошибкой (${signal ?? code})`;
-    throw new Error(reason);
-  }
 }
 
 // `answer` is the last message of the turn, `structured` the same by a schema, `failed` is the program's own verdict on it.

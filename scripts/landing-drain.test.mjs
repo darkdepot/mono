@@ -1,5 +1,4 @@
 import { registerFixtureCatalog } from './test-fixtures/decision-home.mjs';
-import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -700,26 +699,16 @@ function qaFixture(t) {
   atomicJson(path.join(f.repo, '.agents/mono-workflow.config.json'), config);
   const qaRoot = path.join(f.root, 'qa'), dir = path.join(qaRoot, f.issue, f.head);
   fs.mkdirSync(dir, { recursive: true });
-  const evidence = path.join(dir, 'session.cast'); fs.writeFileSync(evidence, 'recorded scratch session');
-  const expected = { issue: f.issue, head: f.head, base: f.mergeSha, scope: 'task', mode: 'ship',
-    recipeSource: 'config', kind: 'behavior', evidenceRoot: qaRoot, expectedItems: [{ id: 'C1', source: 'task', expectation: 'Reject missing certificate' }], taskCriteria: ['C1'] };
-  const certificate = { ...expected, gateEligible: true, verdict: 'passed',
-    items: [{ id: 'C1', source: 'task', expectation: 'Reject missing certificate', outcome: 'passed', evidence: [evidence] }] };
-  const current = { tasks: { [f.issue]: { head: f.head, project: null } }, projects: {} };
-  const saveState = () => atomicJson(path.join(qaRoot, 'state.json'), current);
-  const save = (scope = 'task', cert = certificate, exp = expected, target = dir) => {
+  const certificate = { issue: f.issue, head: f.head, base: f.mergeSha, scope: 'task', mode: 'ship',
+    recipeSource: 'config', kind: 'behavior', gateEligible: true, verdict: 'passed' };
+  const save = (scope = 'task', cert = certificate, target = dir) => {
     atomicJson(path.join(target, scope + '-report.json'), { certificate: 'mono-qa certificate\n' + JSON.stringify(cert) });
-    atomicJson(path.join(target, scope + '-expected.json'), exp);
-    pinLegacyQaFixtureReports(f.root);
   };
-  saveState();
-  const prepare = () => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare',
-    '--root', f.root, '--config', f.config, '--issue', f.issue, '--head', f.head, '--ship-report', f.reportFile], { env: f.env, encoding: 'utf8' });
-  return { ...f, dir, expected, certificate, current, save, saveState, prepare };
+  return { ...f, dir, certificate, save };
 }
 
-for (const scenario of ['missing', 'foreign-head', 'foreign-issue', 'failed', 'unverified', 'given-version', 'file-recipe', 'short-without-reason']) {
-  test(`QA deploy preparation and landing refuse ${scenario} without writes`, t => {
+for (const scenario of ['missing', 'foreign-head', 'foreign-issue', 'failed', 'unverified', 'given-version', 'file-recipe']) {
+  test(`QA landing refuses ${scenario} legacy report without writes`, t => {
     const f = qaFixture(t);
     if (scenario !== 'missing') {
       if (scenario === 'foreign-head') f.certificate.head = 'f'.repeat(40);
@@ -727,12 +716,8 @@ for (const scenario of ['missing', 'foreign-head', 'foreign-issue', 'failed', 'u
       if (['failed', 'unverified'].includes(scenario)) f.certificate.verdict = scenario;
       if (scenario === 'given-version') Object.assign(f.certificate, { mode: scenario, gateEligible: false });
       if (scenario === 'file-recipe') Object.assign(f.certificate, { recipeSource: 'file', gateEligible: false });
-      if (scenario === 'short-without-reason') {
-        f.expected.kind = f.certificate.kind = 'no-behavior'; delete f.certificate.items;
-      }
       f.save();
     }
-    const r = f.prepare(); assert.notEqual(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout + r.stderr, /QA|qa/);
     assertRecordRefused(f, [], /QA|qa/, '901');
     atomicJson(f.pending, [f.record]);
     const shared = state.attemptState(f.root, f.entry);
@@ -741,131 +726,18 @@ for (const scenario of ['missing', 'foreign-head', 'foreign-issue', 'failed', 'u
   });
 }
 
-for (const short of [false, true]) {
-  test(`QA deploy preparation and landing accept green ${short ? 'short' : 'behavior'} certificate`, t => {
-    const f = qaFixture(t);
-    if (short) {
-      f.expected.kind = f.certificate.kind = 'no-behavior'; f.certificate.reason = 'Punctuation only'; delete f.certificate.items;
-    }
-    f.save();
-    assert.equal(f.prepare().status, 0);
-    const r = f.run('record', ['--issue', f.issue, '--attempt', '1', '--pr', '901']);
-    assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.equal(f.run('status').status, 0);
-    // Advancing main is deliberately not compared to the recorded QA base.
-    f.mock.tip = 'e'.repeat(40); f.github(); assert.equal(f.prepare().status, 0);
-  });
-}
-
-test('QA final project certificate blocks landing and wave on missing or changed composition', t => {
-  const f = qaFixture(t); f.save();
-  f.current.tasks[f.issue].project = 'example-project';
-  const project = f.current.projects['example-project'] = { issues: [
-    { issue: 'MONO-900', head: 'c'.repeat(40), statusType: 'started', mergedAt: '2026-09-30T00:00:00Z', labels: [] },
-    { issue: f.issue, head: f.head, statusType: 'started', mergedAt: null, labels: [] },
-    { issue: 'MONO-899', statusType: 'started', labels: ['Этап'] }
-  ] };
-  f.saveState();
-  assert.notEqual(f.prepare().status, 0, 'last implementation needs a project certificate');
-  assertRecordRefused(f, [], /project|QA/, '901');
-  const build = project.issues.filter(row => !row.labels.includes('Этап')).map(({ issue, head }) => ({ issue, head }));
-  const cert = { ...f.certificate, scope: 'project', project: 'example-project', build };
-  const exp = { ...f.expected, scope: 'project', project: 'example-project', build,
-    expectedItems: ['R1', 'AE1'].map(id => ({id,source:'requirement',expectation:'Reject missing certificate'})), taskCriteria: [] };
-  cert.items = exp.expectedItems.map(item => ({ ...f.certificate.items[0], ...item }));
-  f.save('project', cert, exp);
-  atomicJson(f.pending, []);
-  assert.equal(f.prepare().status, 0);
-  assert.equal(f.run('record', ['--issue', f.issue, '--attempt', '1', '--pr', '901']).status, 0);
-  project.issues[1].mergedAt = f.record.mergedAt; f.saveState();
-  atomicJson(path.join(f.root, 'control.json'), { halt: true });
-  const projectReport = path.join(f.dir, 'project-report.json');
-  const reportBytes = fs.readFileSync(projectReport); fs.unlinkSync(projectReport);
-  assert.notEqual(f.run('verify', ['--install-sha', f.tip, '--worktree', f.repo]).status, 0,
-    'all merged PRs still need project QA before wave installation');
-  fs.writeFileSync(projectReport, reportBytes);
-  const verified = f.run('verify', ['--install-sha', f.tip, '--worktree', f.repo]);
-  assert.equal(verified.status, 0, verified.stdout + verified.stderr);
-  for (const change of ['head', 'add', 'remove']) {
-    const original = structuredClone(project.issues);
-    if (change === 'head') project.issues[0].head = 'd'.repeat(40);
-    if (change === 'add') project.issues.push({ issue: 'MONO-898', head: 'd'.repeat(40), statusType: 'completed', mergedAt: '2026-09-29T00:00:00Z', labels: [] });
-    if (change === 'remove') project.issues.shift();
-    f.saveState();
-    assert.notEqual(f.prepare().status, 0, change);
-    assert.notEqual(f.run('verify', ['--install-sha', f.tip, '--worktree', f.repo]).status, 0, change);
-    project.issues = original;
-  }
+test('QA landing accepts green legacy certificate', t => {
+  const f = qaFixture(t);
+  f.save();
+  const r = f.run('record', ['--issue', f.issue, '--attempt', '1', '--pr', '901']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(f.run('status').status, 0);
 });
 
-test('QA wave installation keeps the later final certificate after a held chain merges', t => {
-  const f = qaFixture(t), finalIssue = 'MONO-902', finalHead = 'e'.repeat(40); f.save();
-  f.current.tasks[f.issue].project = 'example-project';
-  f.current.tasks['MONO-900'] = { head: 'd'.repeat(40), project: 'example-project' };
-  f.current.tasks[finalIssue] = { head: finalHead, project: 'example-project' };
-  const project = f.current.projects['example-project'] = { heldIssues: [f.issue, 'MONO-900'], issues: [
-    { issue: f.issue, head: f.head, statusType: 'started', mergedAt: f.record.mergedAt, labels: [] },
-    { issue: 'MONO-900', head: 'd'.repeat(40), statusType: 'started', mergedAt: '2026-10-02T00:00:00Z', labels: [] },
-    { issue: finalIssue, head: finalHead, statusType: 'started', mergedAt: null, labels: [] }
-  ] };
-  const build = project.issues.map(({ issue, head }) => ({ issue, head }));
-  const identity = { issue: finalIssue, head: finalHead, scope: 'project', project: 'example-project', build };
-  f.save('project', { ...f.certificate, ...identity }, { ...f.expected, ...identity,
-    shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${finalIssue}\nHead SHA: ${finalHead}\nPR: #902` },
-    path.join(f.root, 'qa', finalIssue, finalHead));
-  f.saveState();
-  assert.equal(f.prepare().status, 0, 'held predecessor accepts the sole unmerged final project certificate');
-  atomicJson(f.pending, []);
-  const recorded = f.run('record', ['--issue', f.issue, '--attempt', '1', '--pr', '901']);
-  assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
-  project.issues.at(-1).mergedAt = '2026-10-03T00:00:00Z'; f.saveState();
-  atomicJson(path.join(f.root, 'control.json'), { halt: true });
-  const result = f.run('verify', ['--install-sha', f.tip, '--worktree', f.repo]);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-});
-
-test('MONO-522 QA wave installation counts a polish task closed without changes as merged at its main SHA', t => {
-  const f = qaFixture(t), polish = 'MONO-903', main = 'e'.repeat(40); f.save();
-  f.current.tasks[f.issue].project = 'example-project';
-  f.current.tasks[polish] = { head: main, project: 'example-project', closedWithoutChanges: true };
-  const project = f.current.projects['example-project'] = { issues: [
-    { issue: f.issue, head: f.head, statusType: 'started', mergedAt: f.record.mergedAt, labels: [] },
-    { issue: polish, head: main, statusType: 'completed', mergedAt: '2026-10-05T00:00:00Z', labels: ['Доводка'], closedWithoutChanges: true }
-  ] };
-  f.saveState();
-  const gate = path.join(f.root, 'qa', polish, main, 'gate.json');
-  fs.mkdirSync(path.dirname(gate), { recursive: true });
-  atomicJson(gate, { issue: polish, head: main, state: 'passed', mode: 'main-final',
-    closedWithoutChanges: true, polish: 'project', lists: { passed: [], holding: [], polish: [], standGap: [], separate: [] } });
-  atomicJson(f.pending, []);
-  const recorded = f.run('record', ['--issue', f.issue, '--attempt', '1', '--pr', '901']);
-  assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
-  atomicJson(path.join(f.root, 'control.json'), { halt: true });
-  const result = f.run('verify', ['--install-sha', f.tip, '--worktree', f.repo]);
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  // Without its gate.json the closed row is not trusted: no PR, no merge.
-  fs.unlinkSync(gate);
-  assert.notEqual(f.run('verify', ['--install-sha', f.tip, '--worktree', f.repo]).status, 0);
-  assert.equal(project.issues.length, 2);
-});
-
-test('QA no recipe preserves deploy and landing and reports that the owner has not enabled the tester (MONO-1135)', t => {
+test('QA no recipe preserves landing (MONO-1135)', t => {
   const f = qaFixture(t);
   atomicJson(f.config, { landing: { install: 'wave-drain' } });
-  const r = f.prepare(); assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /тестировщик не включён, нужен ответ владельца/);
   assert.equal(f.run('record', ['--issue', f.issue, '--attempt', '1', '--pr', '901']).status, 0);
-  f.report.certificate = f.report.certificate.replace('https://github.com/owner/repo/pull/901', '#901');
-  f.publish();
-  const numeric = f.prepare();
-  assert.equal(numeric.status, 0, numeric.stdout + numeric.stderr);
-});
-
-test('QA no-recipe preparation does not require orchestrator worker records', t => {
-  const f = fixture(t);
-  const r = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare', '--config', f.config], { env: f.env, encoding: 'utf8' });
-  assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /тестировщик не включён, нужен ответ владельца/);
 });
 
 test('QA default observers read host config even when worker config is missing', t => {
@@ -905,59 +777,6 @@ test('QA legacy dispatch recovers the original host config, never the worker cop
   assert.throws(() => state.landedShip(f.root, f.entry, undefined, {}), /host configuration mismatch/);
 });
 
-test('QA connected standalone preparation uses read-back ship and still requires QA', t => {
-  const f = qaFixture(t);
-  fs.unlinkSync(path.join(f.root, 'workers.json'));
-  fs.unlinkSync(f.confirmFile);
-  const recovered = path.join(f.root, 'qa', 'read-back-ship.json');
-  atomicJson(recovered, { issue: f.issue, head: f.head, certificate: f.report.certificate });
-  const run = head => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare',
-    '--root', f.root, '--config', f.config, '--issue', f.issue, '--head', head, '--ship-report', recovered], { env: f.env, encoding: 'utf8' });
-  // The launch pins keep the risk after the registry entry is gone; with neither, preparation proceeds with a line.
-  assert.notEqual(run(f.head).status, 0, 'connected risky task cannot skip missing QA');
-  fs.unlinkSync(f.entry.pins.file);
-  const unrecorded = run(f.head);
-  assert.equal(unrecorded.status, 0, unrecorded.stdout + unrecorded.stderr);
-  assert.deepEqual(JSON.parse(unrecorded.stdout), { state: 'not-connected', reason: 'риск задачи не записан, тестировщик проверит её в выпуске' });
-  // With host-recorded risky class, standalone read-back ship still requires QA without confirmFile.
-  atomicJson(path.join(f.root, 'workers.json'), { [f.issue]: { issue: f.issue, risk: 'risky' } });
-  assert.notEqual(run(f.head).status, 0, 'connected risky task cannot skip missing QA');
-  f.save();
-  const good = run(f.head); assert.equal(good.status, 0, good.stdout + good.stderr);
-  assert.equal(JSON.parse(good.stdout).state, 'passed');
-  f.certificate.head = 'f'.repeat(40); f.save();
-  assert.notEqual(run(f.head).status, 0);
-  assert.notEqual(run('f'.repeat(40)).status, 0, 'read-back certificate is still bound to live head');
-});
-
-test('QA preparation names a missing config without raw ENOENT', t => {
-  const f = qaFixture(t), config = path.join(f.root, 'missing-config.json');
-  const result = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare', '--config', config],
-    { env: f.env, encoding: 'utf8' });
-  assert.equal(result.status, 1);
-  assert.equal(result.stdout, '');
-  assert.equal(result.stderr.trim().split('\n').length, 1);
-  assert.match(result.stderr, /QA:/);
-  assert.ok(result.stderr.includes(config));
-  assert.doesNotMatch(result.stderr, /ENOENT/);
-});
-
-test('QA preparation names missing required flags without a Node path error', t => {
-  const f = qaFixture(t);
-  const script = path.resolve('scripts/orchestrator/qa.mjs');
-  const cases = [ [[], 'config'], [['--config', f.config], 'root'],
-    [['--config', f.config, '--root', f.root], 'issue'],
-    [['--config', f.config, '--root', f.root, '--issue', f.issue], 'head'],
-    [['--config', f.config, '--root', f.root, '--issue', f.issue, '--head', f.head], 'ship-report'] ];
-  for (const [args, flag] of cases) {
-    const result = spawnSync(process.execPath, [script, 'prepare', ...args], { env: f.env, encoding: 'utf8' });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /Usage:/);
-    assert.match(result.stderr, new RegExp(`missing --${flag}`));
-    assert.doesNotMatch(result.stderr, /Received undefined|The "path" argument/);
-  }
-});
-
 test('MONO-1132 landedShip, attemptState and landing-drain close attempt with PR-based Ship report and no manual certificate', t => {
   const f = qaFixture(t);
   delete f.report.certificate;
@@ -965,7 +784,6 @@ test('MONO-1132 landedShip, attemptState and landing-drain close attempt with PR
   f.report.repo = 'owner/repo';
   f.report.prReport = { repo: 'owner/repo', pr: 901, head: f.head, issue: f.issue };
   f.publish();
-  f.expected.ship = { issue: f.issue, head: f.head, pr: 901, repo: 'owner/repo' };
   f.save();
   atomicJson(f.pending, [f.record]);
   const config = JSON.parse(fs.readFileSync(f.config, 'utf8'));
@@ -1000,7 +818,6 @@ test('MONO-1132 round 2: landedShip and attemptState keep 0.80.0 attempts landed
   f.report.repo = 'owner/repo.git';
   f.report.prReport = { repo: 'https://github.com/owner/repo.git', pr: '901', head: f.head, issue: f.issue };
   f.publish();
-  f.expected.shipCertificate = `mono-ship green certificate\nShip: green\nIssue(s): ${f.issue}\nHead SHA: ${f.head}\nPR: https://github.com/owner/repo/pull/901`;
   f.save();
   assert.deepEqual(
     state.landedShip(f.root, f.entry, 'Owner/Repo', config),
@@ -1013,8 +830,6 @@ test('MONO-1132 round 2: landedShip and attemptState keep 0.80.0 attempts landed
   delete f.report.prReport;
   f.report.pr = 'https://github.com/owner/repo/pull/901';
   f.publish();
-  delete f.expected.shipCertificate;
-  f.expected.ship = { issue: f.issue, head: f.head, pr: 'https://github.com/Owner/Repo/pull/901' };
   f.save();
   assert.deepEqual(
     state.landedShip(f.root, f.entry, 'Owner/Repo', config),
@@ -1035,6 +850,5 @@ test('MONO-1132 round 2: landedShip and attemptState keep 0.80.0 attempts landed
 
   f.report.pr = 'https://github.com/owner/repo/pull/999';
   f.publish();
-  assert.throws(() => state.landedShip(f.root, f.entry, 'Owner/Repo', config), /PR number mismatch/);
   assert.equal(state.attemptState(f.root, f.entry, config).state, 'stopped');
 });

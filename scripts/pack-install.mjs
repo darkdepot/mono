@@ -16,8 +16,9 @@ import { isLiveRegisteredWorker, readRegistrySafe } from './legacy-workers.mjs';
 import { hostGroupState, hostRunsInProgress } from './host-verification.mjs';
 import { configFile, readConfigFile, readGateConfig, settingsFile, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
-import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
-import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
+import { requireQaPassed, testerMode } from './qa-gate.mjs';
+const QA_HEAD = /^[a-f0-9]{40}$/;
+const QA_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, retireWorkbenchPlaces, verifyRestoredWorkbench, checkInstallPaths, registerAntigravityPackRoot, finalizeWorkbenchPublication, stripTestE2eProducts, countWorkbenchAgentFiles, archiveLegacyAgentFiles } from './workbench-install.mjs';
@@ -47,7 +48,6 @@ import {
   sanitizeHolder,
   verifyBeforeDecision,
 } from './workbench-holders.mjs';
-import { hasShipEvidence, normalizeShipBinding } from './ship-certificate.mjs';
 import { parseGithubRepo, readAndValidateReleaseRecord, readCommitVerificationStatus, releaseVerificationRequired } from './pack-release.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
@@ -316,7 +316,7 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
     return null;
   });
   if (!record) return;
-  return withQaGateBasis(options.root, record.issue, record.qaAdmission?.state, (state, issues) => underSettings(() => {
+  return underSettings(() => {
     const config = readGateConfig(options.config), recipeSource = connected(config);
     if (recipeSource && testerMode(config, { root: options.root, issue: record.issue, head: record.head }) === 'gate') {
       const git = releaseGit(options.repo, options.env), checkout = fs.realpathSync(options.repo);
@@ -324,22 +324,13 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
         throw new Error(`запустите установщик из проверенной копии ${expected.tag} в --repo`);
       verifyTree(checkout, expected, 'git', settingsLock && fs.realpathSync(settingsLock));
       const admission = record.qaAdmission;
-      const source = hasShipEvidence(admission)
-        ? admission
-        : options.shipCertificate
-          ? { certificate: fs.readFileSync(options.shipCertificate, 'utf8') }
-          : null;
-      if (!source) throw new Error(`${record.issue}: нужен сертификат Ship или PR-отчёт Ship`);
-      const ship = normalizeShipBinding(source, {
-        issue: record.issue,
-        head: record.head,
-        ...(record.repo !== undefined ? { repo: record.repo } : {}),
-        ...(record.pr !== undefined ? { pr: record.pr } : {}),
+      requireQaPassed({
+        root: options.root, config, issue: record.issue, head: record.head, allowLegacy: true,
+        ...(admission?.qa !== undefined ? { qa: admission.qa } : {}),
       });
-      requireQaPassed({ root: options.root, config, issue: record.issue, head: record.head, ship, state });
     }
-    return guardedAction(state);
-  }));
+    return guardedAction();
+  });
 }
 
 function installedEntries(place, env) {
@@ -4052,7 +4043,7 @@ const PACK_BOOL_FLAGS = new Map([
 ]);
 const PACK_VALUE_FLAGS = new Map([
   ['--root', 'root'], ['--repo', 'repo'], ['--source', 'source'], ['--tag', 'tag'], ['--commit', 'commit'],
-  ['--config', 'config'], ['--issue', 'issue'], ['--ship-certificate', 'shipCertificate'],
+  ['--config', 'config'], ['--issue', 'issue'],
   ['--operation-id', 'operationId'], ['--operation-status', 'operationStatus'],
   ['--mode', 'mode'], ['--products-root', 'productsRoot'],
   ['--codex-home', 'codexHome'], ['--request-id', 'requestId'],
@@ -4091,7 +4082,7 @@ async function runPackInstallCli() {
   let resolvedRoot = null;
   let shouldCleanOneShot = false;
   try {
-    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--ship-certificate FILE] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--mode rollback] [--codex-outside-workbench] [--codex-incompatible-with-prior] [--skip-fresh] [--no-skip-fresh] [--side-by-side] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
+    if (args.includes('--help')) console.log('pack-install.mjs [--root STATE] [--repo CHECKOUT | --source URL_OR_DIR] --tag v<VERSION> [--commit SHA] [--config FILE] [--issue KEY] [--check-admission] [--background] [--detach] [--operation-id ID] [--operation-status ID] [--mode rollback] [--codex-outside-workbench] [--codex-incompatible-with-prior] [--skip-fresh] [--no-skip-fresh] [--side-by-side] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave] [--antigravity] [--antigravity-only]');
     else {
       options = parsePackCliArgs(args);
       resolvedRoot = options.root ? path.resolve(options.root) : workbenchStateRoot(os.homedir());

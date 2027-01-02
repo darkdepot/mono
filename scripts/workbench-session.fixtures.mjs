@@ -24,9 +24,6 @@ import { createWorkbenchRunner } from './test-fixtures/workbench-runner.mjs';
 import { cloneTree } from './test-fixtures/clone-tree.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { diagnostic, INITIAL_LINEAR_WAIT_MS, JOURNAL_TIMEOUT_REASON, ProcessTimeout } from './workbench-host.mjs';
-import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs, writeVideoTools } from './fixtures/qa-publication.mjs';
-import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
-import { qaPublicationTask } from './qa-publication.mjs';
 import { CONFIG_FILE, readGateConfig, packDefaults } from './settings.mjs';
 import { recordProductCatalog } from './decision-storage.mjs';
 import { computeManifestDigest, RELEASE_MANIFEST_FILE, RELEASE_STORE_SCHEMA } from './pack-releases.mjs';
@@ -201,7 +198,6 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const watchdog = write(path.join(home, 'collector-watch.cjs'), ownerWatchdog());
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !key.startsWith('GIT_') && !key.startsWith('ANTIGRAVITY_') && key !== 'MONO_HOST' && key !== 'MONO_WORKBENCH_CLIENT' && key !== 'CLAUDE_CODE_SESSION_ID' && key !== 'CODEX_THREAD_ID'));
-  writeVideoTools(binDir);
   const env = { ...clean, MONO_HOUSEKEEP_BACKGROUND: '0', HOME: home, PATH: binDir + path.delimiter + (clean.PATH ?? ''), CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href + ' --require=' + JSON.stringify(watchdog), MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
   const options = input => ({ cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 120_000 });
@@ -1065,28 +1061,6 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   ok(live('test-space'));
 });
 
-test('Workbench binds QA refresh to the current issue even with a shared team key', t => {
-  const f = fixture(t, 'claude', 'qa');
-  // The fixture's HOME contains the protected snapshot. Only its dedicated
-  // temporary directory belongs to the synthetic worker.
-  f.env.TMPDIR = fs.mkdtempSync(path.join(f.env.HOME, 'tmp-'));
-  const product = ok(f.run([wb, 'product']));
-  const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
-  const snapshot = path.join(f.env.HOME, 'snapshot');
-  const head = '1'.repeat(40);
-  const refresh = (data, revision = 0) => command('qa', 'state-write', '--root', f.root + '/',
-    '--file', write(path.join(snapshot, 'state.json'), data), '--expect', String(revision));
-  const state = { workbench: product.workbench, tasks: { [task.id]: { issueId: issue, project, head } },
-    projects: { [project]: { issues: [{ issue: task.id, head }] } } };
-  const standalone = { workbench: product.workbench, tasks: { [task.id]: { issueId: issue, project: null, head } } };
-  refused(refresh({ ...state, workbench: { ...product.workbench, workspace: 'other' } }), /состояние QA/, 1);
-  refused(refresh({ ...state, projects: {} }), /составе проекта/, 1);
-  assert.equal(fs.existsSync(path.join(f.root, 'qa/state.json')), false);
-  assert.equal(ok(refresh(state)).revision, 1);
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json'))).tasks[task.id], state.tasks[task.id]);
-  assert.equal(ok(refresh(standalone, 1)).revision, 2);
-});
-
 test('registration refuses origin rewrites and grafts even when local origin and the directory are unchanged', t => {
   const f = fixture(t, 'claude');
   const git = (...args) => {
@@ -1103,412 +1077,6 @@ test('registration refuses origin rewrites and grafts even when local origin and
   write(path.join(f.cwd, '.git/info/grafts'), git('rev-parse', 'HEAD') + ' ' + f.binding.anchor + '\n');
   git('merge-base', '--is-ancestor', f.binding.anchor, 'HEAD');
   assert.throws(() => selectProduct(f.ready, f.cwd), /копия/);
-});
-
-test('Workbench validates the complete QA project build before saving expectations and opening a pass', t => {
-  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo',
-    { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
-  const head = '1'.repeat(40), second = { ...task, id: 'Q-2', uuid: other };
-  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
-  const workbench = ok(f.run([wb, 'product'])).workbench;
-  const build = [{ issue: task.id, head }, { issue: second.id, head: '2'.repeat(40) }];
-  const state = { workbench, tasks: { [task.id]: { issueId: issue, head, project } },
-    projects: { [project]: { issues: build.map((item, i) => ({ ...item, labels: [], statusType: 'started',
-      issueId: i ? other : issue })) } } };
-  const expected = { ...qa.expected, workbench, project, issueId: issue, projectId: project, scope: 'project', build };
-  const cmd = (name, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), name, '--root', f.root, ...args]);
-  const args = ['--scope', 'project', '--issue', task.id, '--head', head];
-  const publish = build => cmd('publish', ...args, '--part', 'expected', '--file',
-    write(path.join(f.root, 'input.json'), { ...expected, build }));
-  const launch = () => cmd('launch-claude', ...args, '--config', f.file, '--definition', f.definition('qa'),
-    '--name', f.role.name, '--session-started', f.started, '--recording', 'cast', ...f.before);
-  f.parent.push(use('closing', linear + 'RetrieveEntities', reIssue(task.id)), answer('closing', { entities: [taskEnt] }),
-    use('member', linear + 'RetrieveEntities', reIssue(second.id)), answer('member', { entities: [{ ...taskEnt, id: other, identifier: second.id, url: 'https://linear.app/test-space/issue/' + second.id }] }));
-  f.sync();
-  ok(cmd('state-write', '--file', write(path.join(f.root, 'state.json'), state), '--expect', '0'));
-  for (const bad of [[], [build[0]], [build[0], build[0]], [build[0], { ...build[1], issue: 'Q-9' }],
-    [build[0], { ...build[1], head }]]) refused(publish(bad), /состав/, 1);
-  const file = path.join(qa.dir, 'project-expected.json');
-  assert.equal(fs.existsSync(file), false);
-  ok(publish(build.toReversed()));
-  const pathLaunch = path.join(qa.dir, 'project-launch.json');
-  write(file, { ...expected, build: [build[0]] });
-  refused(launch(), /состав/, 1);
-  assert.equal(fs.existsSync(pathLaunch), false);
-  ok(publish(build));
-  ok(launch());
-});
-
-function moveMonoFolder(f) {
-  const [old, next] = ['.mono-agent-workflow', '.mono'].map(name => path.join(f.env.HOME, name));
-  fs.renameSync(old, next); fs.symlinkSync('.mono', old); f.restart();
-}
-
-test('MONO-1216: a QA session of its own opens, runs, reports and continues a pass in Claude Workbench', t => {
-  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
-  const head = '1'.repeat(40);
-  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
-  const { workbench } = ok(f.run([wb, 'product']));
-  const expected = { ...qa.expected, workbench, issueId: issue, projectId: project };
-  const cmd = (name, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), ...name.split(' '),
-    '--root', f.root, '--issue', task.id, '--head', head, ...args]);
-  const observed = effort => ['--config', f.file, '--family', 'claude', '--model', f.role.model, '--effort', effort];
-  const session = observed(f.role.effort);
-  const open = (...extra) => cmd('open', ...session, '--main-video', qa.mainVideo, ...extra);
-  const file = path.join(qa.dir, 'task-expected.json'), launchFile = path.join(qa.dir, 'task-launch.json');
-  // The assignment check of launch-claude: foreign expectations or another target open nothing.
-  write(file, { ...expected, issueId: other, projectId: other });
-  refused(open(), /QA/, 1);
-  ok(cmd('publish', '--part', 'expected', '--file', write(path.join(f.root, 'input.json'), expected)));
-  refused(open('--target', JSON.stringify({ issue: task.id, issueId: other, projectId: project })), /другая цель/, 1);
-  const wrongEffort = cmd('open', ...observed('max'), '--main-video', qa.mainVideo);
-  assert.equal(wrongEffort.status, 1);
-  assert.match(wrongEffort.stderr, /усилие сессии не совпадает/);
-  assert.equal(fs.existsSync(launchFile), false);
-  const { launch, progress } = ok(open('--target', JSON.stringify({ issue: task.id, issueId: issue, projectId: project })));
-  assert.equal(launch.agent, undefined);
-  const id = ['--launch-id', launch.id];
-  writeFixtureVideo(launch.mainVideo);
-  ok(cmd('progress step', ...id, '--pass', String(progress.pass), '--item', qa.item.id, '--result', 'passed', '--evidence', launch.mainVideo));
-  // A resumed session answers to the record of its own pass and to the same assignment.
-  assert.equal(ok(cmd('check-owner', ...id, ...session)).launch.id, launch.id);
-  // MONO-1252: ~/.mono-agent-workflow becomes ~/.mono in the middle of the pass, which then goes on to its confirmation.
-  moveMonoFolder(f);
-  assert.equal(ok(cmd('check-owner', ...id, ...session)).launch.id, launch.id);
-  write(file, { ...expected, issueId: other, projectId: other });
-  refused(cmd('check-owner', ...id, ...session), /QA/, 1);
-  write(file, expected);
-  const report = fixtureReport({ ...qa, mainVideo: launch.mainVideo }, { launch, progress });
-  ok(cmd('publish', ...id, '--part', 'report', '--file', write(path.join(f.root, 'report.json'), report)));
-  assert.equal(ok(cmd('progress settle', ...id, '--config', f.file, '--ship-report', qa.shipReport)).action, 'closed');
-  const body = cmd('publication-body', ...id);
-  assert.equal(body.status, 0, body.stderr);
-  const attachment = path.join(f.root, 'downloaded.mp4');
-  fs.copyFileSync(launch.mainVideo, attachment);
-  assert.equal(ok(cmd('confirm-publication', ...id, '--comment-id', 'c1', '--body-file', write(path.join(f.root, 'body.md'), body.stdout),
-    '--attachment-id', 'v1', '--downloaded-file', attachment)).commentId, 'c1');
-  assert.equal(ok(open('--session', f.registration.sessionId)).launch.session, f.registration.sessionId);
-});
-
-test('MONO-1240: Workbench confirms a QA report returned by a plain final message or by SubagentHandback', t => {
-  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
-  const head = '1'.repeat(40);
-  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
-  const { workbench } = ok(f.run([wb, 'product']));
-  write(path.join(qa.dir, 'task-expected.json'), { ...qa.expected, workbench, issueId: issue, projectId: project });
-  const opened = openQaPass({ ...qa, family: 'claude', agent: 'mono:qa', model: f.role.model, effort: f.role.effort, recordingExtension: 'mp4',
-    workbench: { root: f.root, session, order: { target: { issue: task.id, issueId: issue, projectId: project } } } });
-  const { launch } = opened;
-  writeFixtureVideo(launch.mainVideo);
-  const report = fixtureReport({ ...qa, mainVideo: launch.mainVideo }, opened);
-  publishPassFile({ ...qa, part: 'report', value: report });
-  assert.equal(settlePass(qa).action, 'closed');
-
-  const says = (content, stop) => ({ type: 'assistant', effort: f.role.effort, message: { model: f.role.model, content,
-    ...(stop === undefined ? {} : { stop_reason: stop }) } });
-  const fenced = value => '`````json\n' + JSON.stringify(value) + '\n`````';
-  const text = (body, stop = 'end_turn') => says([{ type: 'text', text: body }], stop);
-  const check = original(['mono-qa check: ' + launch.id, 'mono-qa video: ' + launch.mainVideo, 'Выполни mono:qa.'].join('\n'));
-  const start = [original('mono-qa launch: ' + launch.id), check, use('look', 'Read'), answer('look', { ok: true })];
-  const final = text('Проверка пройдена.\n\n' + fenced(report));
-  const handback = (id, input = { summary: 'ok' }) => use(id, 'SubagentHandback', input);
-  const delivered = id => answer(id, { delivered: true });
-  const publication = original(qaPublicationTask(launch));
-  const incomplete = 'журнал не охватывает проверку', differs = 'отчёт помощника и сохранённый различаются';
-  const other = { ...report, certificate: report.certificate.replace('"passed"', '"failed"') };
-  assert.notDeepEqual(other, report);
-  const cases = [
-    ['plain final message', [final]],
-    ['plain final message after thinking', [says([{ type: 'thinking', thinking: '' }], 'end_turn'), final]],
-    ['plain final message, then the publication task', [final, publication, text('Опубликовал.')]],
-    ['pause, continuation, plain final message', [text('Пауза.'), original('Продолжи.'), final]],
-    ['report, then a receipted handback', [text(fenced(report), null), handback('h'), delivered('h')]],
-    ['handback carrying the report', [handback('h', { message: fenced(report) }), delivered('h')]],
-    ['handback, then the publication task', [final, handback('h'), delivered('h'), publication, text('Опубликовал.')]],
-    ['no stop reason and no handback', [text(fenced(report), null)], incomplete],
-    ['stop reason absent and no handback', [says([{ type: 'text', text: fenced(report) }])], incomplete],
-    ['no stop reason, then the publication task', [text(fenced(report), null), publication], incomplete],
-    ['message cut off', [text(fenced(report), 'max_tokens')], incomplete],
-    ['tool call in the reporting message', [says([{ type: 'text', text: fenced(report) }, use('more', 'Read')], 'end_turn')], incomplete],
-    ['work after the report', [final, use('more', 'Read'), answer('more', { ok: true })], differs],
-    ['words after the report', [final, text('Дополнение.')], differs],
-    ['handback refused', [final, handback('h'), answer('h', { delivered: false })], incomplete],
-    ['handback failed', [final, handback('h'), { ...delivered('h'), is_error: true }], incomplete],
-    ['handback unanswered', [final, handback('h')], incomplete],
-    ['refused handback, then a plain report', [handback('h', { message: fenced(report) }), answer('h', { delivered: false }), final], incomplete],
-    ['changed report', [text(fenced(other))], differs],
-    ['report of another launch', [text(fenced({ ...report, launchId: other.launchId.replace(/^./, c => c === '0' ? '1' : '0') }))], differs],
-    ['two reports', [text(fenced(report) + '\n\n' + fenced(report))], differs],
-    ['pause instead of a report', [text('Пауза.')], incomplete],
-    ['new check after the report', [final, check], incomplete],
-    ['new check after the publication', [final, publication, text('Опубликовал.'), check], incomplete],
-    ['other instruction after the report', [final, original('Проверь ещё раз.')], incomplete],
-    ['report of another agent', [{ ...final, agentId: 'a2' }], /другому помощнику/],
-    ['report of another session', [{ ...final, sessionId: other.launchId }], /не подтвердила модель/],
-  ];
-  f.parent.push(f.call);
-  f.sync();
-  const log = f.base(f.agent) + '.jsonl';
-  // logs() writes the session and the agent of this pass; a foreign row keeps its own.
-  const journal = rows => f.logs([...start, ...rows], f.agent);
-  const script = write(path.join(f.root, 'cases.mjs'), `import fs from 'node:fs';
-import { verifyClaudeQaPassLog } from ${JSON.stringify(pathToFileURL(path.join(pack, 'scripts/qa-claude-verification.mjs')).href)};
-const { log, agent, launch, report, journals } = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-console.log(JSON.stringify(journals.map(text => { fs.writeFileSync(log, text); return verifyClaudeQaPassLog(log, agent, launch, report); })));`);
-  const results = ok(f.run([script, write(path.join(f.root, 'cases.json'),
-    { log, agent: f.agent, launch, report, journals: cases.map(([, rows]) => journal(rows)) })]));
-  assert.deepEqual(cases.map(([name, , reason], i) => [name, reason?.test?.(results[i].reason) ? reason : results[i].reason ?? null]),
-    cases.map(([name, , reason]) => [name, reason ?? null]));
-
-  // The command the orchestrator runs next takes the same journal.
-  write(log, journal([final]));
-  const cli = (name, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), name,
-    '--root', f.root, '--issue', task.id, '--head', head, '--launch-id', launch.id, ...args]);
-  const begin = () => cli('publication-claude-begin', '--agent-id', f.agent, '--log', log);
-  const turn = ok(begin());
-  assert.ok(turn.prompt.startsWith(qaPublicationTask(launch)));
-  ok(cli('publication-claude-end', '--token', turn.token));
-  write(log, journal([final, original(turn.prompt), text('Linear не ответил.')]));
-  moveMonoFolder(f); // MONO-1252: the second turn finds the saved video in the renamed folder.
-  assert.equal(ok(begin()).turn, 2);
-});
-
-test('MONO-1240: a record behind a symbolic link is refused with that reason', t => {
-  const f = fixture(t, 'claude');
-  // An input file handed over through a linked folder, as /tmp is on macOS.
-  const inputs = path.join(f.root, 'inputs'), linked = path.join(f.root, 'linked');
-  write(path.join(inputs, 'expected.json'), {});
-  fs.symlinkSync(inputs, linked);
-  const publish = folder => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'publish', '--root', f.root, '--issue', task.id,
-    '--head', '1'.repeat(40), '--part', 'expected', '--file', path.join(folder, 'expected.json')]);
-  refused(publish(linked), /символическую ссылку.*настоящий путь/, 1);
-  assert.doesNotMatch(publish(inputs).stderr, /символическую ссылку/);
-  const folder = path.dirname(f.pointer), real = folder + '-real';
-  fs.renameSync(folder, real);
-  fs.symlinkSync(real, folder);
-  refused(f.run([wb, 'product']), /символическую ссылку.*настоящий путь/, 1);
-  fs.unlinkSync(folder);
-  fs.mkdirSync(folder);
-  fs.symlinkSync(path.join(real, 'ready.json'), f.pointer);
-  refused(f.run([wb, 'product']), /символическую ссылку.*настоящий путь/, 1);
-});
-
-test('MONO-1224: a Codex QA session in Workbench runs its GPT pass from open to a confirmed publication beside a Claude record', t => {
-  const f = fixture(t, 'claude-second', 'qa', 'work', false, 'demo', { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
-  // As installed: Codex runs its own release, which packRoots does not list. The Claude record of the folder stays.
-  const thread = '019a0000-0000-7000-8000-000000000001';
-  f.installed(f.pointer, { ...f.ready, packRoot: depot, packRoots: { claude: depot, 'claude-second': depot } });
-  delete f.env.CLAUDE_SESSION_ID;
-  Object.assign(f.env, { CODEX_THREAD_ID: thread,
-    NODE_OPTIONS: '--import=' + pathToFileURL(agyWorkerProcessStub(f.env.HOME, { comm: codexApp, file: 'codex-process.mjs' })).href });
-  const head = '1'.repeat(40);
-  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
-  const attempt = roles => write(path.join(f.root, 'workers.json'), { [task.id]: { risk: 'risky', modelRoutes: { personalRoles: { qa: roles } } } });
-  // The product itself selects GPT; the record of the attempt names the exact model.
-  write(f.file, { ...JSON.parse(fs.readFileSync(f.file)), models: { roles: { qa: { engine: 'codex', model: 'gpt-product', effort: 'high' } } } });
-  attempt({ engine: 'codex', model: 'gpt-fixture', effort: 'high' });
-  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
-  assert.equal(f.run([path.join(pack, 'scripts/workbench-install.mjs')]).stdout.trim(), pack);
-  const { workbench } = ok(f.run([wb, 'product']));
-  const expected = { ...qa.expected, workbench, issueId: issue, projectId: project };
-  const cmd = (name, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), ...name.split(' '),
-    '--root', f.root, '--issue', task.id, '--head', head, ...args]);
-  const observed = (effort = 'high', model = 'gpt-fixture') => ['--config', f.file, '--family', 'gpt', '--model', model, '--effort', effort];
-  const target = (issueId = issue) => ['--session', thread, '--target', JSON.stringify({ issue: task.id, issueId, projectId: project })];
-  const open = (session = observed(), to = target()) => cmd('open', ...session, ...to, '--main-video', qa.mainVideo);
-  const file = path.join(qa.dir, 'task-expected.json'), launchFile = path.join(qa.dir, 'task-launch.json');
-  const publish = value => cmd('publish', '--session', thread, '--part', 'expected', '--file', write(path.join(f.root, 'input.json'), value));
-
-  // The assignment check of launch-claude: another task, target, commit, model or effort opens nothing.
-  refused(publish({ ...expected, issueId: other, projectId: other }), /QA/, 1);
-  write(file, { ...expected, issueId: other, projectId: other });
-  refused(open(), /QA/, 1);
-  write(file, { ...expected, head: '3'.repeat(40) });
-  refused(open(), /QA/, 1);
-  ok(publish(expected));
-  refused(open(undefined, target(other)), /другая цель/, 1);
-  refused(open(undefined, ['--session', thread, '--target', JSON.stringify({ issue: 'Q-2', issueId: issue, projectId: project })]), /другая цель/, 1);
-  for (const [session, reason] of [[observed('max'), /усилие сессии не совпадает/], [observed('high', 'gpt-product'), /модель сессии не совпадает/]]) {
-    const wrong = open(session);
-    assert.equal(wrong.status, 1);
-    assert.match(wrong.stderr, reason);
-  }
-  assert.equal(fs.existsSync(launchFile), false);
-
-  const { launch, progress } = ok(open());
-  assert.deepEqual([launch.family, launch.model, launch.effort, launch.session, launch.agent, launch.workbench],
-    ['gpt', 'gpt-fixture', 'high', thread, undefined, undefined]);
-  const id = ['--launch-id', launch.id];
-  writeFixtureVideo(launch.mainVideo);
-  const step = () => cmd('progress step', ...id, '--pass', String(progress.pass), '--item', qa.item.id, '--result', 'passed', '--evidence', launch.mainVideo);
-  ok(step());
-  // Interrupted, then continued after the settings moved QA to another model: the pass answers to its own record.
-  ok(cmd('progress pause', ...id, '--pass', String(progress.pass), '--reason', 'limit'));
-  attempt({ engine: 'claude', model: f.role.model, effort: f.role.effort });
-  assert.equal(ok(cmd('check-owner', ...id, ...observed(), ...target())).launch.id, launch.id);
-  refused(cmd('check-owner', ...id, ...observed(), ...target(other)), /другая цель/, 1);
-  const resumed = ok(cmd('progress start', ...id, '--config', f.file));
-  assert.deepEqual([resumed.action, resumed.pass], ['resume', progress.pass]);
-
-  const report = fixtureReport({ ...qa, mainVideo: launch.mainVideo }, { launch, progress });
-  ok(cmd('publish', ...id, '--part', 'report', '--file', write(path.join(f.root, 'report.json'), report)));
-  assert.equal(ok(cmd('progress settle', ...id, '--config', f.file, '--ship-report', qa.shipReport)).action, 'closed');
-  const body = cmd('publication-body', ...id);
-  assert.equal(body.status, 0, body.stderr);
-  const attachment = path.join(f.root, 'downloaded.mp4');
-  fs.copyFileSync(launch.mainVideo, attachment);
-  const confirm = text => cmd('confirm-publication', ...id, '--comment-id', 'c1', '--body-file', write(path.join(f.root, 'body.md'), text),
-    '--attachment-id', 'v1', '--downloaded-file', attachment);
-  assert.equal(confirm(body.stdout.replace(head, '3'.repeat(40))).status, 1);
-  assert.equal(ok(confirm(body.stdout)).commentId, 'c1');
-  assert.deepEqual([JSON.parse(fs.readFileSync(launchFile)).id, JSON.parse(fs.readFileSync(path.join(qa.dir, 'task-publication.json'))).launchId],
-    [launch.id, launch.id]);
-  const gate = ok(cmd('prepare', '--config', f.file, '--ship-report', qa.shipReport));
-  assert.deepEqual([gate.state, gate.lists.passed.map(item => item.item), gate.lists.holding], ['passed', [qa.item.id], []]);
-});
-
-test('MONO-1226: an Antigravity QA session in Workbench runs its pass from open to a confirmed publication', t => {
-  const f = agyFixture(t, { targets: { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] } });
-  const tools = path.join(f.home, 'tools');
-  writeVideoTools(tools);
-  f.env.PATH = tools + path.delimiter + (f.env.PATH ?? '');
-  assert.equal(fs.existsSync(path.join(f.home, '.claude')), false);
-  const agyWb = path.join(f.agyPack, 'scripts/workbench.mjs');
-  const agyQa = path.join(f.agyPack, 'scripts/orchestrator/qa.mjs');
-  const head = '1'.repeat(40);
-  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
-  const agyModel = packDefaults().models.roles.qa.antigravity.model;
-  const attempt = roles => write(path.join(f.root, 'workers.json'), { [task.id]: { risk: 'risky', modelRoutes: { personalRoles: { qa: roles } } } });
-  write(f.file, { ...JSON.parse(fs.readFileSync(f.file)), models: { roles: { qa: { engine: 'antigravity', model: agyModel, effort: 'high' } } } });
-  attempt({ engine: 'antigravity', model: 'gemini-fixture', effort: 'high' });
-  const { workbench } = ok(f.run([agyWb, 'product']));
-  const expected = { ...qa.expected, workbench, issueId: issue, projectId: project };
-  const cmd = (name, ...args) => f.run([agyQa, ...name.split(' '), '--root', f.root, '--issue', task.id, '--head', head, ...args]);
-  const target = (issueId = issue, key = task.id) => ['--session', session, '--target', JSON.stringify({ issue: key, issueId, projectId: project })];
-  const open = (extra = [], to = target()) => cmd('open', '--config', f.file, '--family', 'antigravity', ...extra, ...to, '--main-video', qa.mainVideo);
-  const launchFile = path.join(qa.dir, 'task-launch.json');
-  const publish = value => cmd('publish', '--session', session, '--part', 'expected', '--file', write(path.join(f.root, 'input.json'), value));
-
-  // Foreign issue / target / model / effort refuse before writing a launch.
-  refused(publish({ ...expected, issueId: other, projectId: other }), /QA/, 1);
-  ok(publish(expected));
-  refused(open([], target(other)), /другая цель/, 1);
-  refused(open([], target(issue, 'Q-2')), /другая цель/, 1);
-  for (const [extra, reason] of [[['--model', agyModel], /модель сессии не совпадает/], [['--effort', 'low'], /усилие сессии не совпадает/]]) {
-    const wrong = open(extra);
-    assert.equal(wrong.status, 1);
-    assert.match(wrong.stderr, reason);
-  }
-  assert.equal(fs.existsSync(launchFile), false);
-
-  // Unconfirmed Workbench open succeeds and records modelConfirmed: false.
-  const { launch, progress } = ok(open());
-  assert.deepEqual([launch.family, launch.model, launch.effort, launch.modelConfirmed, launch.session, launch.agent],
-    ['antigravity', 'gemini-fixture', 'high', false, session, undefined]);
-  const id = ['--launch-id', launch.id];
-  writeFixtureVideo(launch.mainVideo);
-  ok(cmd('progress step', ...id, '--pass', String(progress.pass), '--item', qa.item.id, '--result', 'passed', '--evidence', launch.mainVideo));
-  ok(cmd('progress pause', ...id, '--pass', String(progress.pass), '--reason', 'limit'));
-  // Even after the attempt record moves QA away, resuming answers to the launch record.
-  attempt({ engine: 'claude', model: packDefaults().models.roles.qa.claude.model, effort: 'high' });
-  assert.equal(ok(cmd('check-owner', ...id, '--config', f.file, '--family', 'antigravity', ...target())).launch.id, launch.id);
-  refused(cmd('check-owner', ...id, '--config', f.file, '--family', 'antigravity', ...target(other)), /другая цель/, 1);
-  const resumed = ok(cmd('progress start', ...id, '--config', f.file));
-  assert.deepEqual([resumed.action, resumed.pass], ['resume', progress.pass]);
-
-  const report = fixtureReport({ ...qa, mainVideo: launch.mainVideo }, { launch, progress });
-  ok(cmd('publish', ...id, '--part', 'report', '--file', write(path.join(f.root, 'report.json'), report)));
-  assert.equal(ok(cmd('progress settle', ...id, '--config', f.file, '--ship-report', qa.shipReport)).action, 'closed');
-  const body = cmd('publication-body', ...id);
-  assert.equal(body.status, 0, body.stderr);
-  assert.match(body.stdout, /^Проверка: выбрано gemini-fixture, усилие high, не подтверждено\.$/m);
-  const attachment = path.join(f.root, 'downloaded.mp4');
-  fs.copyFileSync(launch.mainVideo, attachment);
-  assert.equal(ok(cmd('confirm-publication', ...id, '--comment-id', 'c1',
-    '--body-file', write(path.join(f.root, 'body.md'), body.stdout),
-    '--attachment-id', 'v1', '--downloaded-file', attachment)).commentId, 'c1');
-  const gate = ok(cmd('prepare', '--config', f.file, '--ship-report', qa.shipReport));
-  assert.deepEqual([gate.state, gate.lists.passed.map(item => item.item), gate.lists.holding], ['passed', [qa.item.id], []]);
-});
-
-test('MONO-860 Workbench rejects stale held member commit before state-write, publish and launch-claude', t => {
-  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo',
-    { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
-  const head = '1'.repeat(40), oldHead = '2'.repeat(40), newHead = '3'.repeat(40);
-  const second = { ...task, id: 'Q-2', uuid: other };
-  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '4'.repeat(40) });
-  const workbench = ok(f.run([wb, 'product'])).workbench;
-  const makeState = (taskHead, rowHead) => ({
-    workbench,
-    tasks: {
-      [task.id]: { issueId: issue, head, project },
-      [second.id]: { issueId: other, head: taskHead, project },
-    },
-    projects: {
-      [project]: {
-        heldIssues: [second.id, task.id],
-        issues: [
-          { issue: task.id, issueId: issue, head, labels: [], statusType: 'started', mergedAt: null },
-          { issue: second.id, issueId: other, head: rowHead, labels: [], statusType: 'started', mergedAt: null },
-        ],
-      },
-    },
-  });
-  const makeBuild = memberHead => [{ issue: task.id, head }, { issue: second.id, head: memberHead }];
-  const cmd = (name, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), name, '--root', f.root, ...args]);
-  const args = ['--scope', 'project', '--issue', task.id, '--head', head];
-  const statePath = path.join(f.root, 'qa/state.json');
-  const expectedPath = path.join(qa.dir, 'project-expected.json');
-  const launchPath = path.join(qa.dir, 'project-launch.json');
-  const progressPath = path.join(qa.dir, 'project-progress.json');
-  const publish = build => cmd('publish', ...args, '--part', 'expected', '--file',
-    write(path.join(f.root, 'input.json'), { ...qa.expected, workbench, project, issueId: issue, projectId: project, scope: 'project', build }));
-  const launch = () => cmd('launch-claude', ...args, '--config', f.file, '--definition', f.definition('qa'),
-    '--name', f.role.name, '--session-started', f.started, '--recording', 'cast', ...f.before);
-  f.parent.push(use('closing', linear + 'RetrieveEntities', reIssue(task.id)), answer('closing', { entities: [taskEnt] }),
-    use('member', linear + 'RetrieveEntities', reIssue(second.id)), answer('member', { entities: [{ ...taskEnt, id: other, identifier: second.id, url: 'https://linear.app/test-space/issue/' + second.id }] }));
-  f.sync();
-
-  // Initial synchronized state with an unstarted peer (head: null in both tasks and project rows) succeeds.
-  ok(cmd('state-write', '--file', write(path.join(f.root, 'state-unstarted.json'), makeState(null, null)), '--expect', '0'));
-  refused(cmd('state-write', '--file', write(path.join(f.root, 'state-null-mismatch.json'), makeState(newHead, null)), '--expect', '1'),
-    /коммит/, 1);
-
-  // Synchronized state with both commits set succeeds.
-  ok(cmd('state-write', '--file', write(path.join(f.root, 'state.json'), makeState(oldHead, oldHead)), '--expect', '1'));
-  const savedBefore = fs.readFileSync(statePath, 'utf8');
-
-  // state-write refuses mismatched held member head without changing qa/state.json.
-  refused(cmd('state-write', '--file', write(path.join(f.root, 'state-stale.json'), makeState(newHead, oldHead)), '--expect', '2'),
-    /коммит/, 1);
-  assert.equal(fs.readFileSync(statePath, 'utf8'), savedBefore);
-
-  // If qa/state.json already holds a newer tasks['Q-2'].head than projects[project].issues,
-  // publish refuses both the stale and the new build without writing project-expected.json.
-  const staleState = write(statePath, { ...makeState(newHead, oldHead), revision: 2 });
-  const staleStateBytes = fs.readFileSync(staleState, 'utf8');
-  refused(publish(makeBuild(oldHead)), /коммит/, 1);
-  refused(publish(makeBuild(newHead)), /коммит/, 1);
-  assert.equal(fs.existsSync(expectedPath), false);
-  assert.equal(fs.readFileSync(statePath, 'utf8'), staleStateBytes);
-
-  // launch-claude also refuses a previously saved stale expected.build without writing launch or progress files.
-  const staleExpectedBytes = fs.readFileSync(
-    write(expectedPath, { ...qa.expected, workbench, project, issueId: issue, projectId: project, scope: 'project', build: makeBuild(oldHead) }),
-    'utf8');
-  refused(launch(), /коммит/, 1);
-  assert.equal(fs.existsSync(launchPath), false);
-  assert.equal(fs.existsSync(progressPath), false);
-  assert.equal(fs.readFileSync(expectedPath, 'utf8'), staleExpectedBytes);
-  assert.equal(fs.readFileSync(statePath, 'utf8'), staleStateBytes);
-
-  // Synchronizing both state entries and expected.build allows state-write, publish and launch-claude to pass.
-  ok(cmd('state-write', '--file', write(path.join(f.root, 'state-synced.json'), makeState(newHead, newHead)), '--expect', '2'));
-  refused(publish(makeBuild(oldHead)), /состав/, 1);
-  assert.equal(fs.readFileSync(expectedPath, 'utf8'), staleExpectedBytes);
-  ok(publish(makeBuild(newHead)));
-  ok(launch());
-  assert.equal(fs.existsSync(launchPath), true);
 });
 
 function agyFixture(t, { comm, parentComm, unsigned, targets, dispatch = false, includeAgyInReady = true, outside = false, codex: inCodex = false } = {}) {
@@ -1601,11 +1169,9 @@ test('Antigravity and Codex Workbench sessions pass host, workbench-install, pro
     assert.equal(prod.teamKey, 'Q');
     assert.equal(prod.mode, 'work');
     const head = '1'.repeat(40);
-    const state = { workbench: prod.workbench, tasks: { [task.id]: { issueId: issue, project, head } },
-      projects: { [project]: { issues: [{ issue: task.id, head }] } } };
     const command = (name, ...args) => f.run([path.join(f.agyPack, 'scripts/orchestrator', name + '.mjs'), ...args]);
-    assert.equal(ok(command('qa', 'state-write', '--root', f.root,
-      '--file', write(path.join(f.home, 'state.json'), state), '--expect', '0')).revision, 1);
+    assert.ok(ok(command('qa', 'live-run', '--root', f.root, '--issue', task.id, '--head', head, '--outcome', 'passed',
+      '--report', `https://linear.app/test-space/issue/${task.id}#comment-ok`)).file);
     assert.equal(fs.existsSync(path.join(f.home, '.claude')), false, 'neither client may touch ~/.claude');
   }
 });
@@ -1624,8 +1190,6 @@ test('Antigravity Workbench fails closed on missing/tampered evidence, refuses C
   refused(f.run([agyWb, 'before', '--role', 'handoff', '--target', JSON.stringify({ project: record.id, projectId: project })]), /Claude Workbench/, 1);
   refused(f.run([agyWb, 'after', '--agent', 'a1', '--name', 'x', '--session', session, '--read', 'r',
     '--target', JSON.stringify({ project: record.id, projectId: project })]), /Claude Workbench/, 1);
-  for (const helper of ['launch-claude', 'verify-claude', 'publication-claude-begin', 'publication-claude-active', 'publication-claude-end'])
-    refused(f.run([agyQa, helper, '--root', f.root, '--config', f.file, '--issue', task.id, '--head', '1'.repeat(40)]), /помощника QA Claude/, 1);
 
   // Running workbench.mjs from a non-Antigravity pack fails closed.
   refused(f.run([path.join(depot, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
@@ -1960,21 +1524,12 @@ test('MONO-1403: renamed linearTeam and old/new team keys pass QA and checkWatch
       worktree, product: 'demo', root: f.root, shipRepo: 'sample-0/app', liveRun: true, workbench: order, idea: { path: snapshot, projectId: project },
     });
 
-    const expectedFile = write(path.join(f.root, `expected-${key}.json`), {
-      workbench: prod.workbench, issue: key, issueId: issue, projectId: project, head, scope: 'task',
-      evidenceRoot: path.join(f.root, 'qa', key, head),
-    });
-    ok(command('qa', 'publish', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', key, '--head', head, '--part', 'expected', '--file', expectedFile));
+
     ok(command('qa', 'live-run', '--root', f.root, '--issue', key, '--head', head, '--outcome', 'passed',
       '--report', `https://linear.app/test-space/issue/${key}#comment-ok`));
   }
 
-  // Foreign team UUID, wrong product, wrong repository, and malformed issue key remain refused.
-  const badTeamExpected = write(path.join(f.root, 'bad-team-expected.json'), {
-    workbench: { ...prod.workbench, teamId: other }, issue: 'REN-1', issueId: issue, projectId: project, head, scope: 'task',
-    evidenceRoot: path.join(f.root, 'qa', 'REN-1', head),
-  });
-  refused(command('qa', 'publish', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', 'REN-1', '--head', head, '--part', 'expected', '--file', badTeamExpected), /ожидания QA/, 1);
+  // Foreign repository and malformed issue key remain refused.
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'REN-1', '--head', head, '--repo', 'other/app'), /состояние QA/, 1);
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', 'bad-1', '--head', head, '--repo', 'sample-0/app'), /состояние QA/, 1);
 
@@ -2044,11 +1599,7 @@ test('MONO-1491: Claude session accepts workbench.mjs product and qa.mjs from ve
   const prod = ok(f.run([releaseWb, 'product']));
   assert.equal(prod.product, 'demo');
   const head = 'a'.repeat(40);
-  const expectedFile = write(path.join(f.root, 'expected-rel.json'), {
-    workbench: prod.workbench, issue: 'Q-1', issueId: issue, projectId: project, head, scope: 'task',
-    evidenceRoot: path.join(f.root, 'qa', 'Q-1', head),
-  });
-  ok(f.run([releaseQa, 'publish', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', 'Q-1', '--head', head, '--part', 'expected', '--file', expectedFile]));
+  ok(f.run([releaseQa, 'live-run', '--session', f.env.CLAUDE_SESSION_ID, '--root', f.root, '--issue', 'Q-1', '--head', head, '--outcome', 'passed', '--report', 'https://linear.app/test-space/issue/Q-1#comment-rel']));
 
   // 2. Bound to the same active profile pack root: verified same-version release dir also succeeds.
   f.env.MONO_BOUND_PACK_ROOT = pack;

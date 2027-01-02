@@ -7,19 +7,8 @@ import { monoHome } from './mono-home.mjs';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { EXIT, configRequest, grant, hold, request, listTickets, databaseFile, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit, statusLines, startTrial, endTrial, summarize, trialSummary } from './sim-seats.mjs';
-import { atomicJson, processStartEpoch } from './runtime.mjs';
+import { processStartEpoch } from './runtime.mjs';
 import { productId } from './settings.mjs';
-import { writeHostState, advanceHostState } from './qa-gate.mjs';
-import { progressFile } from './qa-progress.mjs';
-
-const screenCheckRequestFile = (root, issue, attempt) => path.join(root, 'consumed', `${issue}-a${attempt}`, 'screen-check-request.json');
-function writeScreenCheckRequest(root, issue, attempt, { head, collectionId, pins, now = new Date().toISOString() }) {
-  const file = screenCheckRequestFile(root, issue, attempt);
-  const existing = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
-  if (existing && existing.head === head && existing.collectionId === collectionId) return file;
-  atomicJson(file, { issue, attempt, head, collectionId, pins, requestedAt: now });
-  return file;
-}
 
 // MONO-526: the machine's simulator seats. Tests never touch the real ~/.mono/sim-seats.
 const fallbackDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-sim-seats-'));
@@ -162,14 +151,18 @@ test('U3: before starting end or session death returns the seat; after it only a
   assert.equal(status(dir, queued2.id).status, 'granted');
 });
 
-test('keys: a repeat is one ticket; task and project, a continuation and another launch are new tickets', t => {
-  const dir = seatsDir(t, 4), owner = session(t), root = scratch(t), head = 'a'.repeat(40);
-  fs.mkdirSync(path.join(root, 'qa'));
-  fs.writeFileSync(path.join(root, 'qa/state.json'), JSON.stringify({ tasks: { 'APP-9': { head } } }));
-  const pass = scope => ({ product: 'app', seats: 4, kind: 'qa-pass', issue: 'APP-9', head, scope, expectations: 'e1', root });
+test('keys: a repeat is one ticket; task and project, a continuation and another launch are new tickets; --expectations is optional for qa-pass', t => {
+  const dir = seatsDir(t, 4), owner = session(t), head = 'a'.repeat(40);
+  const pass = scope => ({ product: 'app', seats: 4, kind: 'qa-pass', issue: 'APP-9', head, scope });
   const task = ask(dir, pass('task'), owner), again = ask(dir, pass('task'), owner), project = ask(dir, pass('project'), owner);
+  assert.equal(task.status, 'granted');
   assert.equal(task.id, again.id);
   assert.notEqual(task.id, project.id);
+  // Legacy --expectations is still silently accepted when passed by an older session, and maps to the same ticket.
+  const withExp = ask(dir, { ...pass('task'), expectations: 'e1' }, owner);
+  assert.equal(withExp.status, 'granted');
+  assert.equal(withExp.id, task.id);
+  assert.equal(Object.hasOwn(withExp.key, 'expectations'), false);
   const continued = ask(dir, { ...pass('task'), continuation: 1 }, owner);
   assert.notEqual(continued.id, task.id);
   assert.ok(continued.requestedAt >= task.requestedAt && continued.seq > task.seq, 'the continuation has its own request time');
@@ -181,27 +174,34 @@ test('keys: a repeat is one ticket; task and project, a continuation and another
   assert.equal(readJournal(dir).filter(event => event.event === 'requested').length, 5);
 });
 
-test('freshness: a changed build or another collectionId abandons the ticket instead of granting it', t => {
+test('freshness: a refreshed design snapshot abandons a waiting screen-check; qa-pass grants without state.json and releases on dead holder', t => {
   const dir = seatsDir(t, 1), owner = session(t), root = scratch(t), head = 'b'.repeat(40);
-  const note = screenCheckRequestFile(root, 'APP-880', 2);
-  fs.mkdirSync(path.dirname(note), { recursive: true });
-  fs.writeFileSync(note, JSON.stringify({ issue: 'APP-880', attempt: 2, head, collectionId: 'c-2' }));
-  fs.mkdirSync(path.join(root, 'qa'));
-  fs.writeFileSync(path.join(root, 'qa/state.json'), JSON.stringify({ tasks: { 'APP-884': { head } } }));
+  const snapshot = path.join(root, 'qa/APP-880/design-snapshot');
+  fs.mkdirSync(path.join(snapshot, 'design'), { recursive: true });
+  fs.writeFileSync(path.join(snapshot, 'design.json'), JSON.stringify({ artboards: ['Home'] }));
+  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v1');
   const blocker = ask(dir, stand('APP-1'), owner);
   const check = ask(dir, { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-880', attempt: 2, head, collection: 'c-2', root }, owner);
-  const pass = ask(dir, { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-884', head, scope: 'task', expectations: 'e', root }, owner);
+  const pass = ask(dir, { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-884', head, scope: 'task' }, owner);
   assert.deepEqual([check.status, pass.status], ['waiting', 'waiting']);
-  fs.writeFileSync(note, JSON.stringify({ issue: 'APP-880', attempt: 2, head, collectionId: 'c-3' }));
-  fs.writeFileSync(path.join(root, 'qa/state.json'), JSON.stringify({ tasks: { 'APP-884': { head: 'c'.repeat(40) } } }));
+  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v2');
   end({ ticket: blocker.id }, { dir });
   assert.equal(status(dir, check.id).status, 'abandoned');
-  assert.equal(status(dir, pass.id).status, 'abandoned');
+  assert.equal(status(dir, pass.id).status, 'granted');
   const abandoned = readJournal(dir).filter(event => event.event === 'abandoned');
-  assert.deepEqual(abandoned.map(event => event.reason), ['screen-check request has another collectionId', 'qa/state.json has another head for the task']);
-  // A current request is granted.
-  fs.writeFileSync(note, JSON.stringify({ issue: 'APP-880', attempt: 2, head, collectionId: 'c-3' }));
-  assert.equal(ask(dir, { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-880', attempt: 2, head, collection: 'c-3', root }, owner).status, 'granted');
+  assert.deepEqual(abandoned.map(event => event.reason), ['the approved design changed']);
+  // Dead holder cancels a granted qa-pass ticket and frees the seat.
+  const transient = session(t);
+  end({ ticket: pass.id }, { dir });
+  const held = ask(dir, { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-885', head, scope: 'task' }, transient);
+  assert.equal(held.status, 'granted');
+  process.kill(transient.pid, 'SIGKILL');
+  for (let i = 0; i < 50; i++) {
+    try { process.kill(transient.pid, 0); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); } catch { break; }
+  }
+  const next = ask(dir, { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-886', head, scope: 'task' }, owner);
+  assert.equal(next.status, 'granted');
+  assert.equal(status(dir, held.id).status, 'cancelled');
 });
 
 test('the old recipe end to end: ready without a run id, checks, stop evidence; several seats need the run id', t => {
@@ -386,11 +386,12 @@ test('a stale waiter neither takes a seat nor lowers its product limit', t => {
   assert.deepEqual(grant(tickets, 5, ticket => ticket.id !== 'stale'), { granted: ['w'], abandoned: ['stale'] });
   // Through the queue: a stale screen check behind the queue does not hold back a fresh pass of the same product.
   const dir = seatsDir(t, 3), owner = session(t), root = scratch(t), head = 'e'.repeat(40);
-  const note = screenCheckRequestFile(root, 'APP-1', 1);
-  fs.mkdirSync(path.dirname(note), { recursive: true });
-  fs.writeFileSync(note, JSON.stringify({ head, collectionId: 'old' }));
+  const snapshot = path.join(root, 'qa/APP-1/design-snapshot');
+  fs.mkdirSync(path.join(snapshot, 'design'), { recursive: true });
+  fs.writeFileSync(path.join(snapshot, 'design.json'), JSON.stringify({ artboards: ['Home'] }));
+  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v2');
   const holder = ask(dir, stand('APP-9', { seats: 3 }), owner);
-  const stale = ask(dir, { product: 'app', seats: 1, kind: 'screen-check', issue: 'APP-1', attempt: 1, head, collection: 'new', root }, owner);
+  const stale = ask(dir, { product: 'app', seats: 1, kind: 'screen-check', issue: 'APP-1', attempt: 1, head, collection: 'new', design: 'stale-digest', root }, owner);
   assert.equal(stale.status, 'abandoned');
   assert.equal(ask(dir, stand('APP-2', { seats: 3 }), owner).status, 'granted');
   assert.equal(status(dir, holder.id).status, 'granted');
@@ -799,7 +800,6 @@ const tree = dir => fs.readdirSync(dir, { recursive: true }).sort().map(name => 
   const file = path.join(dir, name);
   return fs.statSync(file).isFile() ? `${name}:${fs.readFileSync(file, 'base64')}` : `${name}/`;
 });
-const hostState = (root, heads) => writeHostState(root, { tasks: Object.fromEntries(Object.entries(heads).map(([issue, head]) => [issue, { head, project: null }])), projects: {} }, { expect: 0 });
 
 test('MONO-528 U1: dispatch and hold --config name one product; seats from qa.seats, absent = 1; web, terminal and bad configs are refused', t => {
   for (const [config, expected] of [[{ projectName: 'Example Ledger' }, 'example-ledger'], [{ projectName: ' Example  App 2 ' }, 'example-app-2'],
@@ -829,9 +829,8 @@ test('MONO-528 U1: dispatch and hold --config name one product; seats from qa.se
 
 test('MONO-528 AE3 and the rule: one seat without qa.seats; the second pass waits before it starts, spends nothing, and starts after the stop (old recipe, S12)', async t => {
   const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), config = productConfig(t), head = 'a'.repeat(40);
-  hostState(root, { 'APP-1': head, 'APP-2': head });
   fs.writeFileSync(path.join(root, 'attempts.json'), JSON.stringify({ 'APP-1': 1, 'APP-2': 1 }));
-  const pass = issue => ['hold', '--config', config, '--kind', 'qa-pass', '--issue', issue, '--head', head, '--scope', 'task', '--expectations', `e-${issue}`, '--root', root, '--continuation', 'auto'];
+  const pass = issue => ['hold', '--config', config, '--kind', 'qa-pass', '--issue', issue, '--head', head, '--scope', 'task', '--continuation', 'auto'];
   const first = await cli(t, dir, pass('APP-1'), { session: owner });
   assert.equal(first.code, EXIT.ok, first.stderr);
   assert.match(first.stdout, /^granted ticket=\S+ status=granted product=example-ledger issue=APP-1/);
@@ -843,7 +842,6 @@ test('MONO-528 AE3 and the rule: one seat without qa.seats; the second pass wait
   assert.equal(second.child.exitCode, null, 'no grant: the host does not launch the tester');
   assert.deepEqual(statusLines({}, { dir }), [`\`APP-2\` ${LINE}: места Example Ledger 1 из 1 (\`APP-1\`), машина 1 из 2; первая в очереди`]);
   assert.deepEqual(tree(root), before, 'waiting writes nothing under the host root');
-  assert.equal(fs.existsSync(progressFile(root, 'APP-2', head, 'task')), false, 'no pass started, no 60/120 minute limit running');
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'attempts.json'), 'utf8'))['APP-2'], 1, 'no attempt');
   // The holder runs an old recipe: ready without a run id; the stop by group, port and simulator (one product seat).
   const id = ticketOf(first.stdout);
@@ -875,10 +873,8 @@ test('MONO-528 rule: only the machine is full; the line names the machine holder
 });
 
 test('MONO-528 U7: a repeated event, a pause, the seat to another task, the continuation waits by its own request time', async t => {
-  const dir = seatsDir(t, 1), owner = session(t), root = scratch(t), head = 'c'.repeat(40);
-  hostState(root, { 'APP-1': head, 'APP-2': head });
-  // The host rule's form: `--continuation auto`; the pass has no progress file (expectations without kind).
-  const passOf = (issue, continuation = 'auto') => ({ product: 'app', productName: 'App', seats: 1, kind: 'qa-pass', issue, head, scope: 'task', expectations: `e-${issue}`, root, continuation });
+  const dir = seatsDir(t, 1), owner = session(t), head = 'c'.repeat(40);
+  const passOf = (issue, continuation = 'auto') => ({ product: 'app', productName: 'App', seats: 1, kind: 'qa-pass', issue, head, scope: 'task', continuation });
   const options = { dir, keeper: false, session: owner, pollMs: 10 };
   const first = await hold(passOf('APP-1'), options);
   assert.equal(first.code, EXIT.ok);
@@ -919,20 +915,11 @@ test('MONO-528 U7: a repeated event, a pause, the seat to another task, the cont
   assert.throws(() => ask(dir, passOf('APP-1', 'later'), owner), /--continuation must be auto or an integer/);
 });
 
-test('MONO-528 S6: the queue reads the screen-check request and qa/state.json as the collector and the host write them after MONO-521/522', async t => {
+test('MONO-528 S6: repeated delivery of screen-check and qa-pass deduplicates without qa/state.json or screen-check-request.json', async t => {
   const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), head = 'd'.repeat(40);
-  // The collector's note through the collector's own writer, and the host state through writeHostState (revision, projects).
-  const note = screenCheckRequestFile(root, 'APP-3', 1), collectionId = `preflight-collect:${head}:1`;
-  fs.mkdirSync(path.dirname(note), { recursive: true });
-  assert.equal(writeScreenCheckRequest(root, 'APP-3', 1, { head, collectionId, pins: path.join(root, 'dispatch/APP-3-a1/pins.json') }), note);
-  const firstNote = JSON.parse(fs.readFileSync(note, 'utf8'));
-  writeScreenCheckRequest(root, 'APP-3', 1, { head, collectionId, pins: path.join(root, 'dispatch/APP-3-a1/pins.json'), now: '2099-01-01T00:00:00.000Z' });
-  assert.deepEqual(JSON.parse(fs.readFileSync(note, 'utf8')), firstNote, 'a repeat for the same head and collection keeps the note');
-  const written = hostState(root, { 'APP-4': head });
-  assert.equal(written.revision, 1);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'qa/state.json'), 'utf8')).revision, 1);
+  const collectionId = `preflight-collect:${head}:1`;
   const check = { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-3', attempt: 1, head, collection: collectionId, root };
-  const pass = { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-4', head, scope: 'project', expectations: 'e', root };
+  const pass = { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-4', head, scope: 'project' };
   const options = { dir, keeper: false, session: owner, pollMs: 10 };
   // A repeated delivery of each event: one ticket, one stand, one verdict.
   for (const input of [check, pass]) {
@@ -946,18 +933,12 @@ test('MONO-528 S6: the queue reads the screen-check request and qa/state.json as
   const journal = readJournal(dir);
   for (const kind of ['screen-check', 'qa-pass'])
     assert.deepEqual(['requested', 'stand-starting', 'verdict'].map(name => journal.filter(event => event.kind === kind && event.event === name).length), [1, 1, 1], kind);
-  // The continuation of a check by items keeps the note (same head, same collection): its ticket is current.
+  // The continuation of a check by items keeps its own ticket and grants once a seat frees.
   const continued = ask(dir, { ...check, continuation: 1 }, owner);
   assert.equal(continued.status, 'waiting');
-  // A merge advances the host state (advanceHostState): a pass waiting for the old build is abandoned, not granted.
-  const stale = ask(dir, { ...pass, scope: 'task' }, owner);
-  advanceHostState(root, { issue: 'APP-4', head: 'e'.repeat(40) });
   for (const ticket of listTickets(dir).filter(ticket => ticket.status === 'ready')) stopRun(dir, ticket.id, { run: ticket.run, udid: ticket.udid });
   assert.equal(status(dir, continued.id).status, 'granted');
-  assert.equal(status(dir, stale.id).status, 'abandoned');
-  assert.equal(readJournal(dir).find(event => event.event === 'abandoned').reason, 'qa/state.json has another head for the task');
-  // The screen check finished (`passed`, stopped) while the collector's note still stands: a replayed event with
-  // `--continuation auto` finds the event's latest ticket and launches nothing new.
+  // Replayed `--continuation auto` finds the event's latest ticket and launches nothing new.
   assert.equal(ask(dir, { ...check, continuation: 'auto' }, owner).id, continued.id);
   const done = listTickets(dir).find(ticket => ticket.kind === 'screen-check' && ticket.key.continuation === 0);
   assert.equal(done.status, 'stopped');
@@ -966,8 +947,7 @@ test('MONO-528 S6: the queue reads the screen-check request and qa/state.json as
 
 test('MONO-528 review 2: auto continues after a lost verdict and past a gap, closes on a final verdict; a refreshed mockup is a new screen check', t => {
   const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), head = 'f'.repeat(40);
-  hostState(root, { 'APP-5': head });
-  const passOf = continuation => ({ product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-5', head, scope: 'task', expectations: 'e', root, continuation });
+  const passOf = continuation => ({ product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-5', head, scope: 'task', continuation });
   // The session died after stand starting, before any verdict: the orchestrator confirms the stop; the check continues.
   const first = ask(dir, passOf('auto'), owner), run = raise(dir, first.id);
   assert.equal(stopRun(dir, first.id, run).code, EXIT.ok);
@@ -982,15 +962,13 @@ test('MONO-528 review 2: auto continues after a lost verdict and past a gap, clo
   // An explicit number past a gap: auto finds the highest one.
   const gap = ask(dir, passOf(4), owner);
   assert.equal(ask(dir, passOf('auto'), owner).id, gap.id);
-  // Screen check: the key carries the approved design of the attempt; a refreshed snapshot is a new check, and a
-  // waiting check whose design changed is abandoned.
-  const snapshot = path.join(root, 'dispatch/APP-6-a1/snapshot');
+  // Screen check: the key carries the approved design snapshot (qa/<KEY>/design-snapshot/);
+  // a refreshed snapshot is a new check, and a waiting check whose design changed is abandoned.
+  const snapshot = path.join(root, 'qa/APP-6/design-snapshot');
   fs.mkdirSync(path.join(snapshot, 'design'), { recursive: true });
   fs.writeFileSync(path.join(snapshot, 'design.json'), JSON.stringify({ artboards: ['Home'] }));
   fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v1');
-  const note = screenCheckRequestFile(root, 'APP-6', 1), collectionId = `preflight-collect:${head}:1`;
-  fs.mkdirSync(path.dirname(note), { recursive: true });
-  writeScreenCheckRequest(root, 'APP-6', 1, { head, collectionId, pins: path.join(root, 'dispatch/APP-6-a1/pins.json') });
+  const collectionId = `preflight-collect:${head}:1`;
   const check = { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-6', attempt: 1, head, collection: collectionId, root, continuation: 'auto' };
   const old = ask(dir, check, owner), oldRun = raise(dir, old.id);
   verdict({ ticket: old.id, outcome: 'passed' }, { dir });
@@ -1013,9 +991,7 @@ test('MONO-528 review 2: auto continues after a lost verdict and past a gap, clo
 
 test('MONO-528 Greptile: a screen-check ticket saved under the key form before the design binding is reused; no second stand', async t => {
   const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), head = '9'.repeat(40);
-  const collectionId = `preflight-collect:${head}:1`, note = screenCheckRequestFile(root, 'APP-8', 1);
-  fs.mkdirSync(path.dirname(note), { recursive: true });
-  writeScreenCheckRequest(root, 'APP-8', 1, { head, collectionId, pins: path.join(root, 'dispatch/APP-8-a1/pins.json') });
+  const collectionId = `preflight-collect:${head}:1`;
   const check = { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-8', attempt: 1, head, collection: collectionId, root };
   // A ticket as MONO-526/527 saved it: its key has no `design`. Filed, then rewritten into the earlier key form.
   const filed = ask(dir, { ...check, design: null }, owner);
@@ -1061,4 +1037,34 @@ test('MONO-1369: a flag without a value before the next flag is refused and leav
   const exported = await cli(t, dir, ['journal', '--jsonl']);
   assert.equal(exported.code, EXIT.ok, exported.stderr);
   assert.deepEqual(exported.stdout.trim().split('\n').map(line => JSON.parse(line).event), ['requested', 'granted', 'stand-starting', 'stand-ready']);
+});
+
+test('MONO-1507 R2 #7: qa-pass ignores expectations in both old and new forms; old then new yields already-granted', async t => {
+  const dir = seatsDir(t, 2), firstOwner = session(t), secondOwner = session(t), head = '8'.repeat(40);
+  const base = { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-9', head, scope: 'task', continuation: 'auto' };
+
+  // 1. Old call form with --expectations, then new call form without --expectations -> same ticket, already-granted.
+  const first = await hold({ ...base, expectations: 'legacy-digest-1' }, { dir, keeper: false, session: firstOwner, pollMs: 10 });
+  assert.equal(first.code, EXIT.ok);
+  assert.equal(Object.hasOwn(first.ticket.key, 'expectations'), false);
+  const second = await hold(base, { dir, keeper: false, session: secondOwner, pollMs: 10 });
+  assert.deepEqual([second.code, second.ticket.id], [EXIT.alreadyGranted, first.ticket.id]);
+  assert.equal(listTickets(dir).length, 1);
+
+  // 2. Ticket already saved in SQLite by a pre-MONO-1507 version WITH key.expectations -> new call form finds it and returns already-granted.
+  const legacyDir = seatsDir(t, 2);
+  const stored = ask(legacyDir, base, firstOwner);
+  const { DatabaseSync } = await import('node:sqlite');
+  const legacyKeyObj = { ...stored.key, expectations: 'old-version-digest' };
+  const legacyId = ticketId(legacyKeyObj);
+  const db = new DatabaseSync(databaseFile(legacyDir));
+  const body = JSON.parse(db.prepare('SELECT body FROM tickets WHERE id = ?').get(stored.id).body);
+  db.prepare('DELETE FROM tickets WHERE id = ?').run(stored.id);
+  db.prepare('DELETE FROM keys WHERE id = ?').run(stored.id);
+  db.prepare('INSERT INTO tickets (id, body) VALUES (?, ?)').run(legacyId, JSON.stringify({ ...body, id: legacyId, key: legacyKeyObj, announced: true }));
+  db.prepare('INSERT INTO keys (base, id) VALUES (?, ?)').run(legacyId, legacyId);
+  db.close();
+  const replayed = await hold(base, { dir: legacyDir, keeper: false, session: secondOwner, pollMs: 10 });
+  assert.deepEqual([replayed.code, replayed.ticket.id], [EXIT.alreadyGranted, legacyId]);
+  assert.equal(listTickets(legacyDir).length, 1);
 });

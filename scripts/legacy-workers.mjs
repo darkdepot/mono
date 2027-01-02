@@ -224,7 +224,7 @@ export function landedShip(root, entry, repo, config) {
   const pins = legacyEffectivePins(entry);
   const branch = pins.baseRef?.replace(/^refs\/remotes\//, "").replace(/^origin\//, "").replace(/^refs\/heads\//, "");
   if (!branch || branch.startsWith("-") || /[\s~^:?*\[\\]/.test(branch)) throw new Error("landing branch unavailable in pins");
-  requireQaPassed({ root, config: qaConfig(root, entry, config), issue: entry.issue, head: report.head, ship });
+  requireQaPassed({ root, config: qaConfig(root, entry, config), issue: entry.issue, head: report.head, ship, allowLegacy: true });
   return { repo: ship.repo, pr: ship.pr, head: ship.head, branch };
 }
 
@@ -275,7 +275,7 @@ export function attemptState(root, entry, config) {
             const { report } = legacyConfirmedShip(root, entry);
             const pinsRepo = legacyEffectivePins(entry)?.shipRepo;
             const ship = normalizeShipBinding(report, { issue: entry.issue, head: report.head, ...(pinsRepo ? { repo: pinsRepo } : {}) });
-            qa = qaDeliveryState({ root, config: effectiveConfig, issue: entry.issue, head: report.head, ship });
+            qa = qaDeliveryState({ root, config: effectiveConfig, issue: entry.issue, head: report.head, ship, allowLegacy: true });
             if (!["passed", "not-connected"].includes(qa.state)) return stopped(qa.reason);
           }
           const landed = landingRecords(root).filter(record => record.issue === entry.issue && record.attempt === entry.attempt);
@@ -299,7 +299,7 @@ export function attemptState(root, entry, config) {
       const { report } = legacyConfirmedShip(root, entry);
       const pinsRepo = legacyEffectivePins(entry)?.shipRepo;
       const ship = normalizeShipBinding(report, { issue: entry.issue, head: report.head, ...(pinsRepo ? { repo: pinsRepo } : {}) });
-      qa = qaDeliveryState({ root, config, issue: entry.issue, head: report.head, ship });
+      qa = qaDeliveryState({ root, config, issue: entry.issue, head: report.head, ship, allowLegacy: true });
       if (!["passed", "not-connected"].includes(qa.state)) return active(qa.reason);
     }
     const visible = visibleState(entry);

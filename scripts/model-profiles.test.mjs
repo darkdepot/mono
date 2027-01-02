@@ -10,7 +10,6 @@ import { agentRoute, checkOwnerQaSession, launchView, prepareAgentLaunch } from 
 import { activeProfile, profilesFile, withProfile, allExhausted, exhaustedEngines, spareRoles } from './model-profiles.mjs';
 import { CONFIG_FILE, packDefaults, roleRoute } from './settings.mjs';
 import { settingsView } from './settings-show.mjs';
-import { qaProfile } from './orchestrator/qa.mjs';
 import { currentRoute, selectWorkbenchRole } from './workbench-roles.mjs';
 import { inspect } from './workbench.mjs';
 
@@ -232,30 +231,6 @@ test('the answer covers workers and review, and names the ones that cannot run',
   assert.doesNotMatch(out, /не запустятся|не действует/);
   assert.doesNotMatch(ok(f.cli('set', '--role', 'code-review', '--model', 'gemini-fixture')), /не запустятся/);
   assert.match(ok(f.cli('set', '--role', 'code-review', '--model', 'gemini-fixture', '--engine', 'claude')), /не запустятся:\n- .*gemini-fixture/);
-});
-
-test('MONO-822: QA of a started attempt runs on the attempt record, everything else on the live profile', t => {
-  const f = workspace(t);
-  const file = f.product('one'), state = path.join(f.dir, 'state');
-  const attempt = modelRoutes => f.write(path.join(state, 'workers.json'), { 'TEST-1': { risk: 'standard', modelRoutes } });
-  const engine = (issue, scope) => agentRoute({ role: 'qa', host, file, profile: qaProfile({ root: state, issue, scope }) }).engine;
-  const productRoot = path.join(f.dir, 'one');
-  const workbench = profile => currentRoute({ productRoot }, 'qa', profile).model;
-  attempt({ roles: {}, personalRoles: { qa: { model: claude(1) } } });
-  const setups = [() => f.profile({ qa: { model: 'gpt-fixture' } }), () => f.write(f.file, { active: null, profiles: {} }), () => f.write(f.file, '{'), () => fs.rmSync(f.file)];
-  for (const setup of setups) {
-    setup();
-    const profile = qaProfile({ root: state, issue: 'TEST-1', scope: 'task' });
-    assert.equal(agentRoute({ role: 'qa', host, file, profile }).model, claude(1));
-    assert.equal(workbench(profile), claude(1), 'Workbench checks the same record');
-    checkOwnerQaSession({ file, family: 'claude', model: claude(1), effort: defaults.qa.claude.effort, profile });
-  }
-  f.profile({ qa: { model: 'gpt-fixture' } });
-  assert.throws(() => workbench(), /native Claude/);
-  assert.equal(engine('TEST-1', 'project'), 'codex');
-  assert.equal(engine('TEST-2', 'task'), 'codex', 'no attempt');
-  attempt({ roles: {} });
-  assert.equal(engine('TEST-1', 'task'), roleRoute('qa', {}, { host }).engine, 'an attempt started without a profile');
 });
 
 test('a broken or unknown file prints one line, launches go on, and no command overwrites it', t => {
@@ -570,26 +545,6 @@ test('MONO-1347 / MONO-1450: full Claude model pin on qa and stage-design uses c
     const wbShow = ok(spawnSync(process.execPath, [path.join(root, 'scripts/model-profiles.mjs'), 'show', '--host', 'claude-code', '--config', file],
       { cwd: f.dir, env: { ...process.env, MONO_HOST: 'workbench', HOME: path.join(f.dir, 'home') }, encoding: 'utf8' }));
     assert.match(wbShow, new RegExp(`^- Тестировщик \\(модель\\): ${fullModel} в Claude, глубина max,`, 'm'), label);
-
-    // qa.mjs open works for standalone claude-cli QA with exact model and effort, and check-owner resumes it;
-    // qa.mjs launch-claude (Agent-only) refuses cleanly instead of downgrading to opus.
-    const state = path.join(f.dir, `state-${label.replace(/\s+/g, '-')}`);
-    const passDir = path.join(state, 'qa', 'TEST-1', qaHead);
-    f.write(path.join(passDir, 'task-expected.json'), { kind: 'no-behavior', expectedItems: [] });
-    const launchRes = f.node('orchestrator/qa.mjs', 'launch-claude', '--root', state, '--issue', 'TEST-1', '--head', qaHead,
-      '--config', file, '--name', 'mono:qa', '--video-omission-reason', 'Text only');
-    assert.equal(launchRes.status, 1, `${label}: launch-claude must refuse claude-cli route`);
-    assert.equal(launchRes.stdout, '', label);
-    assert.match(launchRes.stderr, /claude-cli/, `${label}: ${launchRes.stderr}`);
-    assert.equal(fs.existsSync(path.join(passDir, 'task-launch.json')), false, `${label}: no launch file created`);
-    assert.equal(fs.existsSync(path.join(passDir, 'task-progress.json')), false, `${label}: no progress file created`);
-
-    const opened = JSON.parse(ok(f.node('orchestrator/qa.mjs', 'open', '--root', state, '--issue', 'TEST-1', '--head', qaHead,
-      '--config', file, '--family', 'claude', '--model', fullModel, '--effort', 'max', '--video-omission-reason', 'Text only')));
-    assert.deepEqual([opened.launch.model, opened.launch.effort], [fullModel, 'max'], label);
-    const checked = JSON.parse(ok(f.node('orchestrator/qa.mjs', 'check-owner', '--root', state, '--issue', 'TEST-1', '--head', qaHead,
-      '--launch-id', opened.launch.id, '--config', file, '--family', 'claude', '--model', fullModel, '--effort', 'max')));
-    assert.equal(checked.launch.id, opened.launch.id, label);
   }
 
   // Working cases pass in both launchView and prepareAgentLaunch:
@@ -614,35 +569,4 @@ test('MONO-1347 / MONO-1450: full Claude model pin on qa and stage-design uses c
     const otherLaunch = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: otherFile, name: 'mono:qa' });
     assert.equal(otherLaunch.mode, expectedMode, engine);
   }
-});
-
-test('MONO-1480: qaProfile and qa.mjs open accept personalRoles from orchestrator request without workers.json while honoring legacy attempt records', t => {
-  const f = workspace(t);
-  const file = f.product('direct-qa');
-  const state = path.join(f.dir, 'state');
-  f.profile({ qa: { model: 'gpt-fixture' } });
-
-  // Without workers.json, explicit personalRoles from orchestrator overrides live profile (including empty {}).
-  const explicit = qaProfile({ root: state, issue: 'TEST-10', scope: 'task', personalRoles: { qa: { model: claude(1) } } });
-  assert.equal(agentRoute({ role: 'qa', host, file, profile: explicit }).model, claude(1));
-  const emptyExplicit = qaProfile({ root: state, issue: 'TEST-10', scope: 'task', personalRoles: {} });
-  assert.equal(agentRoute({ role: 'qa', host, file, profile: emptyExplicit }).engine, roleRoute('qa', {}, { host }).engine);
-
-  // Without personalRoles and without workers.json, falls back to live profile.
-  const live = qaProfile({ root: state, issue: 'TEST-10', scope: 'task' });
-  assert.equal(agentRoute({ role: 'qa', host, file, profile: live }).engine, 'codex');
-
-  // Legacy workers.json attempt record still takes precedence as before.
-  f.write(path.join(state, 'workers.json'), { 'TEST-11': { risk: 'standard', modelRoutes: { roles: {}, personalRoles: { qa: { model: claude(1) } } } } });
-  const legacy = qaProfile({ root: state, issue: 'TEST-11', scope: 'task', personalRoles: { qa: { model: 'gpt-fixture' } } });
-  assert.equal(agentRoute({ role: 'qa', host, file, profile: legacy }).model, claude(1));
-
-  // CLI qa.mjs open accepts --personal-roles JSON.
-  const qaHead = 'd'.repeat(40);
-  const passDir = path.join(state, 'qa', 'TEST-10', qaHead);
-  f.write(path.join(passDir, 'task-expected.json'), { kind: 'no-behavior', expectedItems: [] });
-  const opened = JSON.parse(ok(f.node('orchestrator/qa.mjs', 'open', '--root', state, '--issue', 'TEST-10', '--head', qaHead,
-    '--config', file, '--family', 'claude', '--model', claude(1), '--effort', defaults.qa.claude.effort,
-    '--personal-roles', JSON.stringify({ qa: { model: claude(1) } }), '--video-omission-reason', 'Text only')));
-  assert.equal(opened.launch.model, claude(1));
 });

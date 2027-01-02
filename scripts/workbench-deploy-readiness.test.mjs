@@ -17,7 +17,6 @@ import { installPack } from './pack-install.mjs';
 import { extractReleaseTree } from './pack-tree.mjs';
 import { runDeploy } from './deploy.mjs';
 import { startDeployCli } from './test-fixtures/cli-worker.mjs';
-import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import {
   archiveClosedOperation,
   closeOperation,
@@ -107,10 +106,7 @@ function makeDeployPackFixture(t, { root: explicitRoot = null, home = null } = {
   const request = { root, worktree: dir, config, repo: 'test/product', issue: 'MONO-994', head: H, certificate: cert(H) };
   const runFile = () => path.join(root, 'landing/deploy', `${request.head}.json`);
   const savedRun = () => JSON.parse(fs.readFileSync(runFile(), 'utf8'));
-  const call = (command, extra = {}) => {
-    if (['merge', 'outcome'].includes(command)) pinLegacyQaFixtureReports(root);
-    return runDeploy(command, { ...request, target: 0, ...extra }, { now: () => read().clock, sleep: async () => {} });
-  };
+  const call = (command, extra = {}) => runDeploy(command, { ...request, target: 0, ...extra }, { now: () => read().clock, sleep: async () => {} });
   return { dir, root, config, request, read, mutate, call, savedRun };
 }
 

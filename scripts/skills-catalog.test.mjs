@@ -704,10 +704,9 @@ test('qa.skills config connects another product and binds task expectations befo
  delete config.qa.skills;assert.equal(selectQaScenarios(args).expectedItems.length,0);
 });
 
-test('another product config flows from selected scenarios through suite and unchanged certificate gate',async t=>{
+test('another product config flows from selected scenarios through suite and thin QA gate',async t=>{
  const {selectQaScenarios}=await import('./skills-select.mjs');
  const {qaDeliveryState}=await import('./qa-gate.mjs');
- const {pinLegacyQaFixtureReports}=await import('./test-fixtures/qa-publication.mjs');
  const f=fixture(t),qaRoot=path.join(f.dir,'host-qa'),indexFile=path.join(f.catalogDir,'index.json');
  const index=json(indexFile);index.productName='Example Skills';index.skillPrefix='example';write(indexFile,JSON.stringify(index));const base=f.commit();
  write(path.join(f.dir,'skills/idea/SKILL.md'),'changed\n');const head=f.commit();
@@ -722,20 +721,14 @@ test('another product config flows from selected scenarios through suite and unc
  assert(result.results.every(r=>r.host==='codex'&&r.durationMs>=0&&r.monotestTasks===2));
  const issue='EXAMPLE-1',dir=path.join(qaRoot,'qa',issue,head),proof=path.join(dir,'suite-result.json');
  write(proof,JSON.stringify(result));
- const shipCertificate=`mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: #1`;
- const expected={...json(path.join(f.dir,'task-expected.json')),scope:'task',issue,mode:'ship',recipeSource:'config',evidenceRoot:dir,shipCertificate};
- const cert={scope:'task',issue,head,base:selection.base,kind:'behavior',mode:'ship',recipeSource:'config',gateEligible:true,verdict:'passed',items:expected.expectedItems.map(item=>({...item,outcome:'passed',evidence:[proof]}))};
- const flush=()=>{write(path.join(dir,'task-expected.json'),JSON.stringify(expected));write(path.join(dir,'task-report.json'),JSON.stringify({certificate:'mono-qa certificate\n'+JSON.stringify(cert)}));pinLegacyQaFixtureReports(qaRoot);};
- write(path.join(qaRoot,'qa/state.json'),JSON.stringify({tasks:{[issue]:{head,project:null}},projects:{}}));
- write(path.join(qaRoot,'workers.json'),JSON.stringify({[issue]:{issue,risk:'risky'}}));flush();
- const input={root:qaRoot,config,issue,head,shipCertificate};assert.equal(qaDeliveryState(input).state,'passed');
+ const reportUrl=`https://linear.app/example/issue/${issue}#comment-1`;
+ const input={root:qaRoot,config,issue,head,risk:'risky',qa:{verdict:'passed',head,report:reportUrl}};
+ assert.equal(qaDeliveryState(input).state,'passed');
  // Real trace checker: no native response and no live fallback keeps the scenario unverified.
  const native=path.join(f.dir,'incomplete.jsonl');write(native,JSON.stringify({type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text:'Что: колонка.\nПринимаем эту идею?'}]}})+'\n');
  const scenario=loadCatalog(indexFile).scenarios.get('idea/approve');
  const check=checkTrace({host:'codex',trace:native,expectedReplies:scenario.hosts.codex.expectedReplies});assert.equal(check.status,'unverified');
- cert.items[0].outcome=check.status;cert.items[0].reason='No background answer or live screenshot';cert.verdict=check.status;flush();
- assert.equal(qaDeliveryState(input).state,'failed');
- cert.kind=expected.kind='no-behavior';delete cert.items;cert.reason='Skill prose';flush();assert.match(qaDeliveryState(input).reason,/scenario.*no-behavior/);
+ assert.equal(qaDeliveryState({...input,qa:{verdict:check.status,head,report:reportUrl}}).state,'failed');
  config.qa.skills.perChange=false;
  assert.deepEqual(selectQaScenarios(args).expectedItems,[]);
 });
