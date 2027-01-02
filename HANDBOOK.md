@@ -115,7 +115,7 @@ Independent QA (`mono:qa`) verifies `risky` tasks (and explicit QA requests) on 
 
 ### Key runtime scripts
 
-- **PR & merge:** `scripts/pr-checks.mjs`, `scripts/ship-pr.mjs`, `scripts/deploy.mjs`, `scripts/orchestrator/landing-guard.mjs`
+- **PR & merge:** `bin/mono ship` (`body`, `ready`, `decide`, `mention`), `scripts/pr-checks.mjs`, `scripts/deploy.mjs`, `scripts/orchestrator/landing-guard.mjs`
 - **Releases & install:** `scripts/pack-install.mjs`, `scripts/pack-update.mjs`, `scripts/pack-release.mjs`, `scripts/pack-releases.mjs`, `scripts/host-verification.mjs`, `bin/mono changelog`
 - **Settings & routing:** `bin/mono project-config`, `bin/mono settings check|choose|greptile|role|show`, `bin/mono models`, `scripts/settings-check.mjs` (old-shape rewrite), `scripts/agent-launch.mjs`, `scripts/verify-pack-state.mjs`
 - **Checks & diagnostics:** `bin/mono validate-workflow`, `bin/mono validate-plugin`, `bin/mono read-budget`, `bin/mono docs-check`, `scripts/verify.mjs`

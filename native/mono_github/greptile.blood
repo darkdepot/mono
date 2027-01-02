@@ -1,0 +1,319 @@
+namespace mono_github
+
+pub const GREPTILE_CHECK: str = "Greptile Review"
+
+pub fn greptile_author_login(login: Option<str>) -> bool {
+    match login {
+        .Some(l) => l == "greptile-apps[bot]" || l == "greptile[bot]",
+        .None => false,
+    }
+}
+
+pub fn greptile_author(user: Option<GhUser>) -> bool {
+    match user {
+        .Some(u) => greptile_author_login(u.login),
+        .None => false,
+    }
+}
+
+pub fn is_bot_login(login: Option<str>) -> bool {
+    let .Some(l) = login else { return false }
+    let low = std.text.ascii_lower_str(l)
+    low.ends_with("[bot]") || low.contains("greptile") || low.contains("devin")
+}
+
+pub fn mentions_greptile(text: str) -> bool {
+    let re = mono_kit.compile_pcre("(?i)@greptileai(?![\\w-])") catch { mono_kit.CmdError { .. } => return false }
+    let spans = mono_kit.pcre_find_all(re, text) catch { mono_kit.CmdError { .. } => return false }
+    !spans.is_empty()
+}
+
+pub fn greptile_app_check(check: PrCheck) -> bool {
+    if check.typename == "StatusContext" { return false }
+    if check.app_slug == .Some("greptile-apps") || check.app_slug == .Some("greptile") { return true }
+    check.app_rest_id == .Some(867647i64)
+}
+
+@derive(std.Eq, std.Show)
+pub struct GreptileDecisionInput {
+    pub action: str,
+    pub reason: str,
+}
+
+pub fn greptile_decision_input(action: str, reason: str) -> GreptileDecisionInput fails { ShipErr } {
+    if action != "call" && action != "skip" {
+        fail ship_fail("Greptile decision must be call or skip")
+    }
+    let trimmed = reason.trim()
+    if trimmed.is_empty() {
+        fail ship_fail("Greptile decision requires a nonempty reason")
+    }
+    GreptileDecisionInput { action: action.clone(), reason: move trimmed }
+}
+
+pub fn greptile_mode_at_base(mode: Option<str>, read_config: || -> std.json.Value fails E) -> Option<str> fails { ShipErr, E } {
+    if mode != .Some("own") { return mode.clone() }
+    let cfg = read_config()?
+    if !cfg.is_object() { fail ship_fail("base Greptile settings must be a JSON object") }
+    if mono_settings.obj_get(cfg, "autoReview") is .Some(ar) {
+        if ar.is_array() && ar.len() == 0u64 { return .Some("on-demand") }
+    }
+    mode.clone()
+}
+
+pub fn visible_reason(reason: str) -> str {
+    reason.replace("&", "&amp;").replace("<", "&lt;").replace("@", "&#64;")
+}
+
+priv fn unescape_reason(text: str) -> str {
+    text.replace("&#64;", "@").replace("&lt;", "<").replace("&amp;", "&")
+}
+
+pub fn decision_body(head: str, action: str, reason: str, scope: str = "manual") -> str {
+    let label = if action == "call" { "вызвать" } else { "пропустить" }
+    "$SHIP_MARKER\n<!-- mono:greptile decision head=$head action=$action scope=$scope -->\nGreptile: $label на `$head`\n\nПричина: ${visible_reason(reason)}"
+}
+
+pub fn call_body(head: str, reason: str) -> str {
+    "$SHIP_MARKER\n<!-- mono:greptile call head=$head -->\n@greptileai review $head\n\nПричина: ${visible_reason(reason)}"
+}
+
+priv fn parse_decision_marker(body: str) -> Option<(str, str, str, str)> {
+    let re = mono_kit.compile_re("^<!-- mono:ship -->\\r?\\n<!-- mono:greptile decision head=([a-f0-9]{40}) action=(call|skip) scope=(manual|[a-f0-9]{64}) -->\\r?\\n[^\\r\\n]+\\r?\\n\\r?\\nПричина: ([\\s\\S]+)$") catch {
+        mono_kit.CmdError { .. } => return .None,
+    }
+    let .Some(caps) = re.captures(body) else { return .None }
+    let (.Some(s1), .Some(s2), .Some(s3), .Some(s4)) = (caps.get(1u64), caps.get(2u64), caps.get(3u64), caps.get(4u64)) else { return .None }
+    .Some((body[s1.lo..s1.hi].clone(), body[s2.lo..s2.hi].clone(), body[s3.lo..s3.hi].clone(), body[s4.lo..s4.hi].clone()))
+}
+
+priv fn parse_call_marker(body: str) -> Option<str> {
+    if (try mono_kit.compile_pcre("^<!-- mono:ship -->\\r?\\n<!-- mono:greptile call head=([a-f0-9]{40}) -->\\r?\\n@greptileai review \\1(?:\\r?\\n|$)")) is .Ok(re) {
+        if (try mono_kit.pcre_find_all(re, body)) is .Ok(spans) {
+            if !spans.is_empty() {
+                if (try body.find("head=")) is .Ok(hpos) {
+                    let s = hpos + 5u64
+                    if s + 40u64 <= body.len() { return .Some(body[s..(s + 40u64)].clone()) }
+                }
+            }
+        }
+    }
+    if (try mono_kit.compile_re("(?i)^<!-- mono:ship -->\\r?\\n@greptileai review ([a-f0-9]{40})(?:\\r?\\n|$)")) is .Ok(leg) {
+        if leg.captures(body) is .Some(caps) {
+            if caps.get(1u64) is .Some(sp) { return .Some(body[sp.lo..sp.hi].clone()) }
+        }
+    }
+    .None
+}
+
+pub struct GreptileDecisionRecord {
+    pub head: str,
+    pub action: str,
+    pub scope: str,
+    pub reason: str,
+    pub by_viewer: bool,
+    pub comment_id: Option<i64>,
+    pub comment_url: Option<str>,
+}
+
+pub struct GreptileCallRecord {
+    pub head: str,
+    pub at: i64,
+}
+
+pub struct GreptilePubs {
+    pub decisions: Vec<GreptileDecisionRecord>,
+    pub calls: Vec<GreptileCallRecord>,
+    pub unmarked: u64,
+}
+
+priv fn comment_belongs_to(comment: IssueComment, login: Option<str>) -> bool {
+    let .Some(target) = login else { return false }
+    if target.is_empty() { return false }
+    match comment.user { .Some(u) => u.login == .Some(target.clone()), .None => false }
+}
+
+pub fn greptile_publications(
+    comments: Vec<IssueComment>,
+    viewer: Option<str>,
+    pr_author: Option<str>,
+) -> GreptilePubs {
+    let decisions: Vec<GreptileDecisionRecord> = []
+    let calls: Vec<GreptileCallRecord> = []
+    let unmarked: u64 = 0u64
+    for i in 0u64..comments.len() {
+        let comment = comments[i]
+        let body = comment.body
+        if parse_decision_marker(body) is .Some((head, action, scope, text)) {
+            let reason = unescape_reason(text)
+            if !reason.trim().is_empty() && body == decision_body(head, action, reason, scope) {
+                decisions.push(GreptileDecisionRecord {
+                    head,
+                    action,
+                    scope,
+                    reason,
+                    by_viewer: comment_belongs_to(comment, viewer),
+                    comment_id: comment.id,
+                    comment_url: comment.html_url.clone(),
+                })
+            }
+        } else if parse_call_marker(body) is .Some(call_head) {
+            let allowed = comment_belongs_to(comment, viewer) || comment_belongs_to(comment, pr_author)
+            let at_opt: Option<i64> = match comment.created_at {
+                .Some(ts) => parse_iso_ms(ts),
+                .None => Option.None,
+            }
+            if allowed && at_opt is .Some(at) {
+                calls.push(GreptileCallRecord { head: call_head, at })
+            }
+        } else {
+            let is_bot_type = match comment.user { .Some(u) => u.user_type == .Some("Bot"), .None => false }
+            if !is_bot_type && mentions_greptile(body) { unmarked = unmarked + 1u64 }
+        }
+    }
+    calls.sort_by(|a: GreptileCallRecord, b: GreptileCallRecord| {
+        if a.at < b.at { std.Ordering.Less }
+        else if a.at > b.at { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    GreptilePubs { decisions, calls, unmarked }
+}
+
+pub fn greptile_activity(snapshot: ShipSnapshot) -> bool {
+    for i in 0u64..snapshot.checks.len() {
+        let c = snapshot.checks[i]
+        if c.head == .Some(snapshot.head.clone()) && c.name == GREPTILE_CHECK { return true }
+    }
+    for i in 0u64..snapshot.reviews.len() {
+        let r = snapshot.reviews[i]
+        if greptile_author(r.user) && r.commit_id == .Some(snapshot.head.clone()) && r.state != .Some("PENDING") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_open_pr_head(repo: str, number: u64, head: str, json: (Vec<str>) -> std.json.Value fails E) -> RestPr fails { ShipErr, E } {
+    let current = decode_rest_pr(json(["api", "repos/$repo/pulls/$number"])?)?
+    if current.state != .Some("open") || current.head_sha != .Some(head.clone()) {
+        fail ship_fail("open PR head changed before Greptile publication")
+    }
+    current
+}
+
+pub fn publish_greptile_call_with(
+    repo: str,
+    number: u64,
+    head: str,
+    reason: str,
+    json: (Vec<str>) -> std.json.Value fails E,
+) -> std.json.Value fails { ShipErr, E } {
+    if !is_repo_slug(repo) || number == 0u64 || !is_sha40(head) {
+        fail ship_fail("repo, PR and head required")
+    }
+    let pr = check_open_pr_head(repo, number, head, json)?
+    let viewer_obj = expect_obj(json(["api", "user"])?, "user")?
+    let viewer_login = opt_null_str(viewer_obj, "login", "user.login")?
+    let comments = decode_issue_comments(json(["api", "--paginate", "--slurp", "repos/$repo/issues/$number/comments"])?)?
+    let pubs = greptile_publications(comments, viewer_login, pr.user_login)
+    for i in 0u64..pubs.calls.len() {
+        if pubs.calls[i].head == head {
+            let b = std.json.object()
+            b.push("posted", mono_settings.jbool(false))
+            b.push("at", std.json.Value.from_i64(pubs.calls[i].at))
+            return b.finish()
+        }
+    }
+    let live_pr = check_open_pr_head(repo, number, head, json)?
+    if live_pr.draft != .Some(false) {
+        fail ship_fail("Greptile call requires leaving draft first")
+    }
+    let body = call_body(head, reason)
+    let comment = decode_issue_comment(json(["api", "--method", "POST", "repos/$repo/issues/$number/comments", "-f", "body=$body"])?, "created comment")?
+    let at_opt: Option<i64> = match comment.created_at { .Some(ts) => parse_iso_ms(ts), .None => Option.None }
+    if comment.id.is_none() || comment.body != body {
+        fail ship_fail("Greptile call publication unconfirmed")
+    }
+    let .Some(at) = at_opt else { fail ship_fail("Greptile call publication unconfirmed") }
+    let b = std.json.object()
+    b.push("posted", mono_settings.jbool(true))
+    b.push("at", std.json.Value.from_i64(at))
+    b.finish()
+}
+
+pub fn publish_greptile_decision_with(
+    repo: str,
+    number: u64,
+    head: str,
+    action: str,
+    reason: str,
+    json: (Vec<str>) -> std.json.Value fails E,
+) -> std.json.Value fails { ShipErr, E } {
+    if !is_repo_slug(repo) || number == 0u64 || !is_sha40(head) {
+        fail ship_fail("repo, PR and head required")
+    }
+    let pr = check_open_pr_head(repo, number, head, json)?
+    let decision = greptile_decision_input(action, reason)?
+    if decision.action == "call" && pr.draft != .Some(false) {
+        fail ship_fail("Greptile call requires leaving draft first")
+    }
+    let viewer_obj = expect_obj(json(["api", "user"])?, "user")?
+    let viewer_login = opt_null_str(viewer_obj, "login", "user.login")?
+    let comments = decode_issue_comments(json(["api", "--paginate", "--slurp", "repos/$repo/issues/$number/comments"])?)?
+    let pubs = greptile_publications(comments, viewer_login, pr.user_login)
+    for i in 0u64..pubs.calls.len() {
+        if pubs.calls[i].head == head { fail ship_fail("Greptile already called on this head") }
+    }
+    let existing: Vec<GreptileDecisionRecord> = []
+    for i in 0u64..pubs.decisions.len() {
+        let d = pubs.decisions[i]
+        if d.head == head && d.scope == "manual" && d.by_viewer { existing.push(d.clone()) }
+    }
+    let existing_call: Option<(Option<i64>, Option<str>)> = .None
+    if decision.action == "call" {
+        for i in 0u64..existing.len() {
+            if existing[i].action == "call" {
+                existing_call = .Some((existing[i].comment_id, existing[i].comment_url.clone()))
+                break
+            }
+        }
+    }
+    let (comment_id, comment_url) = match existing_call {
+        .Some(pair) => pair,
+        .None => {
+            if !existing.is_empty() { fail ship_fail("Greptile decision already published on this head") }
+            let body = decision_body(head, decision.action, decision.reason, "manual")
+            let _ = check_open_pr_head(repo, number, head, json)?
+            let posted = decode_issue_comment(json(["api", "--method", "POST", "repos/$repo/issues/$number/comments", "-f", "body=$body"])?, "created comment")?
+            if posted.id.is_none() || posted.body != body {
+                fail ship_fail("Greptile decision publication unconfirmed")
+            }
+            (posted.id, posted.html_url)
+        },
+    }
+    let b = std.json.object()
+    b.push("action", mono_settings.jstr(decision.action))
+    b.push("reason", mono_settings.jstr(decision.reason))
+    b.push("head", mono_settings.jstr(head))
+    if comment_id is .Some(cid) { b.push("commentId", std.json.Value.from_i64(cid)) }
+    if comment_url is .Some(u) { b.push("url", mono_settings.jstr(u)) }
+    if decision.action == "call" {
+        let call = publish_greptile_call_with(repo, number, head, decision.reason, json)?
+        if mono_settings.path_bool(call, "posted") != .Some(true) {
+            fail ship_fail("Greptile already called on this head")
+        }
+        b.push("called", mono_settings.jbool(true))
+        b.push("call", call)
+    } else {
+        b.push("called", mono_settings.jbool(false))
+    }
+    b.finish()
+}
+
+pub fn publish_greptile_call(repo: str, number: u64, head: str, reason: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ShipErr } {
+    publish_greptile_call_with(repo, number, head, reason, |args| run_gh_json(args)?)?
+}
+
+pub fn publish_greptile_decision(repo: str, number: u64, head: str, action: str, reason: str) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ShipErr } {
+    publish_greptile_decision_with(repo, number, head, action, reason, |args| run_gh_json(args)?)?
+}

@@ -1,0 +1,128 @@
+namespace mono_kit
+
+pub fn find_executable_in_path(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path_env) = std.sys.Env.var("PATH") else { return .None }
+    for dir in path_env.split(":") {
+        let t = dir.trim()
+        if t.is_empty() { continue }
+        let cand = std.path.join_in(.Posix, t, name)
+        if is_executable_file(cand) { return .Some(move cand) }
+    }
+    .None
+}
+
+pub fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_follow(path) {
+        .Some(st) => st.kind == std.sys.FileKind.File && (st.mode == 0u16 || (st.mode & 0x0049u16) != 0u16),
+        .None => false,
+    }
+}
+
+pub fn is_apple_git_shim(candidate: str) -> bool needs { std.sys.Fs } {
+    let .Some(shim_st) = stat_follow("/usr/bin/git") else { return candidate == "/usr/bin/git" }
+    let .Some(cand_st) = stat_follow(candidate) else { return candidate == "/usr/bin/git" }
+    cand_st.dev == shim_st.dev && cand_st.inode == shim_st.inode
+}
+
+pub fn find_git_in_developer_dir(dev_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let t = dev_dir.trim()
+    if t.is_empty() || !t.starts_with("/") { return .None }
+    for rel in [
+        "usr/bin/git",
+        "Contents/Developer/usr/bin/git",
+        "Toolchains/XcodeDefault.xctoolchain/usr/bin/git",
+        "Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/git",
+    ] {
+        let cand = std.path.join_in(.Posix, t, rel)
+        if is_executable_file(cand) { return .Some(move cand) }
+    }
+    .None
+}
+
+// Read-only macOS check matching scripts/os-tools.mjs: never runs /usr/bin/git or xcrun.
+pub fn resolve_darwin_developer_git() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !std.os.macos() { return .None }
+    if std.sys.Env.var("DEVELOPER_DIR") is .Some(raw) {
+        let explicit = raw.trim()
+        if !explicit.is_empty() { return find_git_in_developer_dir(explicit) }
+    }
+    let out = run_cmd("/usr/bin/xcode-select", ["-p"], RunOptions { timeout_ms: 5_000u64 }) catch {
+        CmdError { .. } => return .None,
+    }
+    if out.timed_out || out.exit_code != .Some(0u8) { return .None }
+    find_git_in_developer_dir(out.stdout.trim())
+}
+
+pub struct WorkingGitPlan {
+    pub git_bin: Option<str>,
+    pub bypassed_shim: bool,
+    pub first_shim_index: i64,
+    pub dirs: Vec<str>,
+}
+
+pub fn inspect_working_git_path() -> WorkingGitPlan needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !std.os.macos() {
+        return WorkingGitPlan { git_bin: find_executable_in_path("git"), bypassed_shim: false, first_shim_index: -1i64, dirs: [] }
+    }
+    let path_val = match std.sys.Env.var("PATH") {
+        .Some(v) => v,
+        .None => "/usr/bin:/bin",
+    }
+    if path_val.is_empty() {
+        return WorkingGitPlan { git_bin: .None, bypassed_shim: false, first_shim_index: -1i64, dirs: [] }
+    }
+    let dirs = path_val.split(":")
+    let first_shim_index: i64 = -1i64
+    let dev_checked = false
+    let dev_backed = false
+    for i in 0u64..dirs.len() {
+        let raw_dir = dirs[i]
+        let dir = if raw_dir.is_empty() { (try resolve_abs(".")).ok() ?? "." }
+            else { (try resolve_abs(raw_dir)).ok() ?? raw_dir.clone() }
+        let candidate = std.path.join_in(.Posix, dir, "git")
+        if !is_executable_file(candidate) { continue }
+        if is_apple_git_shim(candidate) {
+            if !dev_checked {
+                dev_backed = resolve_darwin_developer_git().is_some()
+                dev_checked = true
+            }
+            if dev_backed {
+                return WorkingGitPlan { git_bin: .Some(move candidate), bypassed_shim: first_shim_index >= 0i64, first_shim_index, dirs }
+            }
+            if first_shim_index < 0i64 { first_shim_index = i.to_i64() }
+            continue
+        }
+        return WorkingGitPlan { git_bin: .Some(move candidate), bypassed_shim: first_shim_index >= 0i64, first_shim_index, dirs }
+    }
+    WorkingGitPlan { git_bin: .None, bypassed_shim: first_shim_index >= 0i64, first_shim_index, dirs }
+}
+
+pub fn require_working_git() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+    if !std.os.macos() { return "git" }
+    let plan = inspect_working_git_path()
+    let .Some(git) = plan.git_bin else { fail err("нужен рабочий git в PATH (полный Xcode не требуется)") }
+    if plan.bypassed_shim { git } else { "git" }
+}
+
+// When macOS has an unbacked /usr/bin/git shim ahead of a working git in PATH, return an env
+// with that working git's directory inserted immediately before the first bypassed shim so child
+// programs (such as gh) never hit the Apple stub. Returns .None when PATH needs no adjustment.
+pub fn with_working_git_path(extra_overrides: Vec<(str, str)> = []) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let overrides = extra_overrides.clone()
+    let plan = inspect_working_git_path()
+    if plan.bypassed_shim && plan.first_shim_index >= 0i64 {
+        if plan.git_bin is .Some(gb) {
+            if (try std.path.parent_in(.Posix, gb)) is .Ok(git_dir) {
+                let idx = plan.first_shim_index.to_u64()
+                let next: Vec<str> = []
+                for i in 0u64..plan.dirs.len() {
+                    if i == idx { next.push(git_dir.clone()) }
+                    next.push(plan.dirs[i].clone())
+                }
+                overrides.push(("PATH", std.text.join(next, ":")))
+            }
+        }
+    }
+    if overrides.is_empty() { return .None }
+    .Some(env_with_overrides(overrides, []))
+}
