@@ -44,7 +44,7 @@ function recordExecCall(call,rows){
  // Indexed, aliased or optional access to tools can still call by name.
  return new RegExp(`\\btools\\.${call.name}\\s*\\(`).test(source)||/\btools\b(?!\s*\.\s*\w+\s*\()/.test(source);
 }
-export function nativeData(host,rows){
+function nativeData(host,rows){
  const audit=auditRows(host,rows);
  const actions=audit.calls.filter(c=>recordExecCall(c,rows));
  const calls=actions.filter(c=>c.name.startsWith('mcp__'));

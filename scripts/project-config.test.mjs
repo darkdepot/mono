@@ -260,8 +260,8 @@ test('landing U1 config: optional blocks, unknown keys, paths and install enumer
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 const reviewer = (engine = 'claude') => ({ engine, model: 'example-reviewer',
-  effortByRisk: Object.fromEntries(risks.map(risk => [risk, engine === 'kimi' ? 'on' : 'high'])),
-  provider: { id: engine === 'pi' ? 'openai' : 'example', endpoint: 'https://models.example.invalid/v1', credentialEnv: 'REVIEW_CREDENTIAL' } });
+  effortByRisk: Object.fromEntries(risks.map(risk => [risk, 'high'])),
+  provider: { id: 'example', endpoint: 'https://models.example.invalid/v1', credentialEnv: 'REVIEW_CREDENTIAL' } });
 function accepted(config) {
   config.models.pairingAccepted = runtime.requiredPairings(config).map(pair => ({ ...pair,
     linearDecision: 'https://linear.app/example/issue/TEST-1#comment-decision', by: 'owner', date: '2026-09-16' }));
@@ -301,7 +301,7 @@ test('pairing records are accepted quietly and decide nothing', () => {
   const reordered = { models: { pairingAccepted: withRecords.models.pairingAccepted, roles: withRecords.models.roles } };
   assert.notEqual(JSON.stringify(withRecords), JSON.stringify(reordered));
   assert.equal(runtime.resolveRole('autoreview', withRecords).fingerprint, runtime.resolveRole('autoreview', reordered).fingerprint);
-  for (const engine of ['claude', 'kimi', 'pi', 'codex'])
+  for (const engine of ['claude', 'codex'])
     assert.equal(runtime.resolveRole('autoreview', { models: { roles: { autoreview: reviewer(engine) } } }).engine, engine);
 });
 // The two review roles default to opposite families, so each model below also meets the default of the other family:
@@ -413,9 +413,9 @@ test('non-model token settings remain valid through CLI and BASE role resolution
       const result = check(); assert.equal(result.status, 0, result.stderr);
       const role = runtime.resolveRole('code-review', config), legacyRole = runtime.resolveRole('autoreview', config);
       git('add', '.'); git('commit', '-m', 'non-model token settings');
-      const pins = runtime.resolveModelRoutes(root, git('rev-parse', 'HEAD'), 'worker-default');
-      assert.deepEqual(pins.roles['code-review'], role);
-      assert.deepEqual(runtime.resolveModelRoutes(root, git('rev-parse', 'HEAD'), 'worker-default', { legacyReviewer: true }).roles.autoreview, legacyRole);
+      const baseCfg = runtime.baseModelConfig(root, git('rev-parse', 'HEAD'));
+      assert.deepEqual(runtime.resolveRole('code-review', baseCfg), role);
+      assert.deepEqual(runtime.resolveRole('autoreview', baseCfg), legacyRole);
     }
     config.models = { roles: { autoreview: reviewer() } }; accepted(config);
     config.models.roles.autoreview.provider.apiKey = String(Math.random());
@@ -423,7 +423,7 @@ test('non-model token settings remain valid through CLI and BASE role resolution
     const result = check(); assert.equal(result.status, 1); assert.match(result.stderr, /credential|fields/i);
     assert.throws(() => runtime.resolveRole('autoreview', config), /credential|fields/i);
     git('add', '.'); git('commit', '-m', 'invalid model credential field');
-    assert.throws(() => runtime.resolveModelRoutes(root, git('rev-parse', 'HEAD'), 'worker-default'), /credential|fields/i);
+    assert.throws(() => runtime.resolveRole('worker-default', runtime.baseModelConfig(root, git('rev-parse', 'HEAD'))), /credential|fields/i);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

@@ -4,7 +4,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFileSync, spawnSync } from "node:child_process";
-import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, modelChoiceRole, overlayChoices, CHOICES_FILE, TRANSPORT_ENGINES, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
+import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, modelChoiceRole, TRANSPORT_ENGINES, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
 import { withProfile } from "./model-profiles.mjs";
 import { resolvePackSkillPath } from "./host-entry-core.mjs";
 import { currentName, isMonoHomeName, monoHome } from "./mono-home.mjs";
@@ -12,7 +12,6 @@ import {
   DARWIN_PERL,
   MISSING_GIT_MESSAGE,
   MissingGitError,
-  probeDarwinProcessAttemptReference,
   probeDarwinProcessTempRoot,
   readDarwinProcessCommands,
   requireWorkingGit,
@@ -43,7 +42,6 @@ export function resolveAgyModel(model, effort) {
   return { requestedModel: model, baseModel: model, effort: effort ?? null, cliModel: model, cliEffort: effort ?? null, fused: false };
 }
 
-export const TEMP_DIR_RE = /^mono-[A-Za-z0-9]{6}$/u;
 export function isOwnedCanonicalDir(target) {
   if (typeof target !== "string" || !path.isAbsolute(target)) return false;
   let st;
@@ -79,8 +77,6 @@ export function allowedFlags(args, names) {
   for (const key of Object.keys(args)) if (![...names, "help"].includes(key)) throw new Error(`unknown argument --${key}`);
 }
 export const SURFACE_REVISION = 6;
-// Collection receipts: the review round on the head; the worker runs the verification (exitCode null).
-export const REVIEW_PRODUCER = "gate-review-v3";
 export const BOUND_PACK_ENV = "MONO_BOUND_PACK_ROOT";
 export function boundPackRoot(env = process.env) {
   const value = env?.[BOUND_PACK_ENV];
@@ -122,12 +118,6 @@ export function packLayout(root = runtimePackRoot()) {
     script: name => path.join(root, 'scripts', name),
   };
 }
-// MONO-518: the task's own release fragment (<fragmentDir>/<KEY>.md) is always inside the task's scope;
-// other fragments and the rest of the directory are not. Null without a landing fragment dir or an issue key.
-export function ownFragment(landing, issue) {
-  const dir = landing?.changelog?.fragmentDir;
-  return dir && /^[A-Z][A-Z0-9]*-[1-9][0-9]*$/.test(issue ?? "") ? `${dir.replace(/\/$/, "")}/${issue}.md` : null;
-}
 export function validateLanding(config) {
   if (config.landing === undefined) return null;
   const require = (condition, message) => { if (!condition) throw new Error(`landing: ${message}`); };
@@ -164,12 +154,6 @@ export function validateLanding(config) {
   return landing;
 }
 
-export function changedPaths(worktree, base, head) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
-  Object.assign(env, { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1", GIT_GRAFT_FILE: "/dev/null", GIT_NO_LAZY_FETCH: "1" });
-  return execFileSync(requireWorkingGit(env, { cwd: worktree }), ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "advice.graftFileDeprecated=false", "diff", "--no-renames", "--name-only", "-z", base, head, "--"],
-    { cwd: worktree, env, encoding: "utf8" }).split("\0").filter(Boolean);
-}
 export function resolvedLocation(file) {
   if (!path.isAbsolute(file ?? "")) throw new Error("absolute evidence/root/worktree paths required");
   if (fs.existsSync(file)) return fs.realpathSync(file);
@@ -190,13 +174,10 @@ function darwinSpellingsOfResolved(resolved, platform = process.platform) {
   }
   return [...spellings];
 }
-export function darwinPathSpellings(file, platform = process.platform) {
-  return darwinSpellingsOfResolved(resolvedLocation(file), platform);
-}
 function tailIsPrefix(prefix, target) {
   return prefix.length <= target.length && prefix.every((part, index) => target[index] === part);
 }
-export function createPathCache(platform = process.platform) {
+function createPathCache(platform = process.platform) {
   const resolvedCache = new Map();
   const lstatCache = new Map();
   const existsCache = new Map();
@@ -314,8 +295,6 @@ export function createPathCache(platform = process.platform) {
     const tList = spellings(targetPath).map(value => normalizePathKey(value, platform));
     return aList.some(a => tList.some(t => t === a || t.startsWith(prefix(a))));
   };
-  const overlap = (left, right) => isSameOrAncestor(left, right) || isSameOrAncestor(right, left);
-
   return {
     platform,
     resolve,
@@ -326,7 +305,6 @@ export function createPathCache(platform = process.platform) {
     spellings,
     samePhysicalPath: samePhysical,
     isSameOrAncestorPath: isSameOrAncestor,
-    pathsOverlap: overlap,
   };
 }
 export function samePhysicalPath(left, right, platform = process.platform) {
@@ -334,9 +312,6 @@ export function samePhysicalPath(left, right, platform = process.platform) {
 }
 export function isSameOrAncestorPath(ancestor, target, platform = process.platform) {
   return createPathCache(platform).isSameOrAncestorPath(ancestor, target);
-}
-export function pathsOverlap(left, right, platform = process.platform) {
-  return createPathCache(platform).pathsOverlap(left, right);
 }
 export function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -452,16 +427,6 @@ function probeSingleProcess(pid, { epoch = false } = {}) {
     },
   };
 }
-// Lightweight single-PID probe (`ps -p <pid>`) avoiding full processTable() and Darwin sysctl scans.
-// Returns null when the PID does not exist; falls back to command-less processTable() if ps returns
-// a non-6-column test-stub format; throws when ps itself is unavailable.
-export function processInfo(pid, { epoch = false } = {}) {
-  const probe = probeSingleProcess(pid, { epoch });
-  if (probe.fallback) {
-    return processTable({ commands: false, epochs: epoch }).find(row => row.pid === pid) ?? null;
-  }
-  return probe.info;
-}
 export const NOINDEX_MARKER = ".metadata_never_index";
 export function findMonoStateRoot(targetPath) {
   if (typeof targetPath !== "string" || !targetPath) return null;
@@ -571,34 +536,6 @@ export function processTable({ commands = true, epochs = true } = {}) {
     return { pid: Number(match[1]), ppid: Number(match[2]), group: Number(match[3]), state: match[4], procStart: match[6].trim(),
       procStartEpoch: epochMap.get(Number(match[1])) ?? null, command: commandMap.get(Number(match[1])) ?? "", uid: Number(match[5]) };
   });
-}
-export function matchesAttemptReference(command, references) {
-  return references.filter(Boolean).some(reference => {
-    let start = 0, index;
-    while ((index = command.indexOf(reference, start)) !== -1) {
-      const next = command[index + reference.length];
-      if (next === undefined || next === "/" || !/[A-Za-z0-9._-]/.test(next)) return true;
-      start = index + reference.length;
-    }
-    return false;
-  });
-}
-// Keep argument/environment bytes private. Callers receive a path-match verdict.
-export function readProcessAttemptReference(row, references) {
-  if (!Number.isSafeInteger(row?.pid) || row.pid <= 0 || !row.procStart) return "unavailable";
-  references = references.filter(value => typeof value === "string" && path.isAbsolute(value));
-  const sameStart = () => processStart(row.pid)?.replace(/\s+/g, " ") === row.procStart.replace(/\s+/g, " ");
-  try {
-    if (!sameStart()) return "unavailable";
-    let verdict;
-    if (process.platform === "linux") {
-      const command = fs.readFileSync(`/proc/${row.pid}/cmdline`, "utf8");
-      verdict = command.split("\0").some(argument => matchesAttemptReference(argument, references)) ? "matched" : "absent";
-    } else if (process.platform === "darwin") {
-      verdict = probeDarwinProcessAttemptReference(row.pid, references);
-    } else return "unavailable";
-    return ["matched", "absent", "unavailable"].includes(verdict) && sameStart() ? verdict : "unavailable";
-  } catch { return "unavailable"; }
 }
 // Keep environment bytes private. Callers receive only a verdict proving that the process's kernel
 // temp-directory environment (TMPDIR/TMP/TEMP/CLAUDE_CODE_TMPDIR) points inside one of `references`.
@@ -729,13 +666,44 @@ export function createLockFileAtomically(file, payload) {
 }
 
 const normalizeLockProcStart = value => typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
-const sameLockProcStart = (row, record) => {
-  if (Number.isFinite(record?.procStartEpoch) && Number.isFinite(row?.procStartEpoch)) {
-    return row.procStartEpoch === record.procStartEpoch;
+const TZ_MIN_MS = -12 * 3600_000, TZ_MAX_MS = 14 * 3600_000, TZ_STEP_MS = 900_000;
+function sameLockProcStart(row, record) {
+  if (Number.isFinite(record?.procStartEpoch)) {
+    const liveEpoch = Number.isFinite(row?.procStartEpoch) ? row.procStartEpoch : processStartEpoch(row?.pid);
+    if (Number.isFinite(liveEpoch)) return liveEpoch === record.procStartEpoch;
   }
   const a = normalizeLockProcStart(row?.procStart), b = normalizeLockProcStart(record?.procStart);
-  return Boolean(a && b && a === b);
-};
+  if (!a || !b) return false;
+  if (a === b) return true;
+  // String-only procStart (no procStartEpoch) from another TZ: fail closed if it matches a valid UTC offset.
+  const recPseudoUtc = startEpoch(b);
+  const liveUtc = Number.isFinite(row?.procStartEpoch) ? row.procStartEpoch : processStartEpoch(row?.pid);
+  if (Number.isFinite(recPseudoUtc) && Number.isFinite(liveUtc)) {
+    const diff = recPseudoUtc - liveUtc;
+    if (diff >= TZ_MIN_MS && diff <= TZ_MAX_MS && diff % TZ_STEP_MS === 0) return true;
+  }
+  return false;
+}
+
+const hasFullLockIdentity = holder =>
+  Number.isInteger(holder?.pid) && holder.pid > 0 &&
+  typeof holder.procStart === "string" && holder.procStart.trim().length > 0 &&
+  Number.isInteger(holder.processGroup) && holder.processGroup > 0;
+
+function buildLockHolder({ operationId = null, bootUuid = undefined, includeHostname = false } = {}) {
+  const hostname = includeHostname ? (() => { try { return os.hostname().trim(); } catch { return ""; } })() : "";
+  return {
+    pid: process.pid,
+    ...(hostname ? { hostname } : {}),
+    procStart: processStart(process.pid),
+    procStartEpoch: processStartEpoch(process.pid),
+    processGroup: processGroupOf(process.pid),
+    lockId: crypto.randomUUID(),
+    bootUuid: bootUuid !== undefined ? bootUuid : currentBootUuid(),
+    ...(operationId ? { operationId } : {}),
+    createdAt: new Date().toISOString(),
+  };
+}
 
 export function lockTreeDead(holder, { processes = null } = {}) {
   let rows = processes ? processes.filter(row => !row.state.startsWith("Z")) : null;
@@ -744,8 +712,7 @@ export function lockTreeDead(holder, { processes = null } = {}) {
     return rows;
   };
   const dead = record => {
-    if (!Number.isInteger(record?.pid) || record.pid <= 0 || !record.procStart ||
-        !Number.isInteger(record.processGroup) || record.processGroup <= 0) return false;
+    if (!hasFullLockIdentity(record)) return false;
     if (rows === null) {
       // Fast single-PID / PGID path when caller did not supply a pre-read table.
       const probe = probeSingleProcess(record.pid);
@@ -753,10 +720,6 @@ export function lockTreeDead(holder, { processes = null } = {}) {
         const info = probe.info;
         if (info && !info.state.startsWith("Z")) {
           if (sameLockProcStart(info, record)) return false;
-          if (Number.isFinite(record.procStartEpoch)) {
-            const epoch = processStartEpoch(record.pid);
-            if (Number.isFinite(epoch) && epoch === record.procStartEpoch) return false;
-          }
           if (record.processGroup === record.pid) {
             // Live process reused the group-leader PID with a different start time: original group emptied.
             return !record.gate || dead(record.gate);
@@ -775,11 +738,7 @@ export function lockTreeDead(holder, { processes = null } = {}) {
     // If record led its own process group (pid === processGroup) and a live process now occupies
     // that PID with a different start time, the kernel could only reuse the PID once the original
     // group emptied; any current members of that PGID belong to the new process.
-    const leaderReused = Boolean(leaderRow && record.processGroup === record.pid &&
-      (Number.isFinite(record.procStartEpoch) && Number.isFinite(leaderRow.procStartEpoch)
-        ? leaderRow.procStartEpoch !== record.procStartEpoch
-        : Boolean(normalizeLockProcStart(leaderRow.procStart) &&
-            normalizeLockProcStart(leaderRow.procStart) !== normalizeLockProcStart(record.procStart))));
+    const leaderReused = Boolean(leaderRow && record.processGroup === record.pid && !sameLockProcStart(leaderRow, record));
     const startSecond = Number.isFinite(record.procStartEpoch) ? Math.floor(record.procStartEpoch / 1000) * 1000 : null;
     const stoppedSecond = Number.isFinite(record.stoppedEpoch) ? Math.floor(record.stoppedEpoch / 1000) * 1000 : null;
     const possibleGroupMember = row => {
@@ -820,6 +779,17 @@ function enrichHolderFromOperation(holder, operation) {
   return null;
 }
 
+function unlinkIfUnchanged(file, st1, raw1) {
+  const st2 = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!st2 || st2.dev !== st1.dev || st2.ino !== st1.ino) return false;
+  let raw2;
+  try { raw2 = fs.readFileSync(file, "utf8"); } catch { return false; }
+  if (raw2 !== raw1) return false;
+  try { fs.unlinkSync(file); syncDir(path.dirname(file)); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
+  return true;
+}
+
 function recoverStaleReclaimMarker(marker, options = {}) {
   const st1 = fs.lstatSync(marker, { throwIfNoEntry: false });
   if (!st1) return true;
@@ -827,47 +797,37 @@ function recoverStaleReclaimMarker(marker, options = {}) {
   let raw1;
   try { raw1 = fs.readFileSync(marker, "utf8"); } catch { return false; }
 
-  const getProcesses = () => options.processes ? options.processes() : processTable({ commands: true, epochs: false });
   const checkOpen = options.hasOpenDescriptors ?? (f => hasOpenDescriptors(f));
-
-  if (raw1.trim() === "") {
-    // Empty .reclaim marker: reclaim ONLY when nobody holds it open AND no live
-    // process capable of creating .reclaim (pack-install, task-change, retire) is running.
+  let rec = null;
+  if (raw1.trim() !== "") {
+    try { rec = JSON.parse(raw1); } catch { rec = null; }
+  }
+  if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
     const openCheck = checkOpen(marker);
     if (!openCheck.ok || openCheck.open) return false;
+    if (raw1.trim() === "") {
+      let procs;
+      try { procs = options.processes ? options.processes() : processTable({ commands: true, epochs: false }); }
+      catch { return false; }
+      if (procs.some(row => !row.state?.startsWith("Z") && row.pid !== process.pid && RECLAIM_CREATOR_RE.test(row.command ?? ""))) {
+        return false;
+      }
+    }
+    return unlinkIfUnchanged(marker, st1, raw1);
+  }
+  const bootUuid = options.currentBootUuid !== undefined ? options.currentBootUuid : currentBootUuid();
+  const bootEpochMs = options.currentBootEpochMs !== undefined ? options.currentBootEpochMs : currentBootEpochMs();
+  if (!holderCreatedBeforeCurrentBoot(rec, { bootUuid, bootEpochMs })) {
+    if (!Number.isInteger(rec.pid) || rec.pid <= 0 || typeof rec.procStart !== "string" || !rec.procStart.trim()) {
+      return false;
+    }
     let procs;
-    try { procs = getProcesses(); } catch { return false; }
-    const liveCreator = procs.some(row =>
-      !row.state?.startsWith("Z") && row.pid !== process.pid && RECLAIM_CREATOR_RE.test(row.command ?? ""));
-    if (liveCreator) return false;
-    const st2 = fs.lstatSync(marker, { throwIfNoEntry: false });
-    if (!st2 || st2.dev !== st1.dev || st2.ino !== st1.ino) return false;
-    let raw2;
-    try { raw2 = fs.readFileSync(marker, "utf8"); } catch { return false; }
-    if (raw2 !== raw1) return false;
-    fs.unlinkSync(marker);
-    syncDir(path.dirname(marker));
-    return true;
+    try { procs = options.processes ? options.processes() : processTable({ commands: false, epochs: false }); }
+    catch { return false; }
+    const alive = procs.some(row => !row.state?.startsWith("Z") && row.pid === rec.pid && sameLockProcStart(row, rec));
+    if (alive) return false;
   }
-
-  let rec;
-  try { rec = JSON.parse(raw1); } catch { return false; }
-  if (!Number.isInteger(rec?.pid) || rec.pid <= 0 || typeof rec.procStart !== "string" || !rec.procStart.trim()) {
-    return false;
-  }
-  let procs;
-  try { procs = options.processes ? options.processes() : processTable({ commands: false, epochs: false }); }
-  catch { return false; }
-  const alive = procs.some(row => !row.state?.startsWith("Z") && row.pid === rec.pid && row.procStart === rec.procStart);
-  if (alive) return false;
-  const st2 = fs.lstatSync(marker, { throwIfNoEntry: false });
-  if (!st2 || st2.dev !== st1.dev || st2.ino !== st1.ino) return false;
-  let raw2;
-  try { raw2 = fs.readFileSync(marker, "utf8"); } catch { return false; }
-  if (raw2 !== raw1) return false;
-  fs.unlinkSync(marker);
-  syncDir(path.dirname(marker));
-  return true;
+  return unlinkIfUnchanged(marker, st1, raw1);
 }
 
 export function reclaimLock(file, options = {}) {
@@ -875,13 +835,7 @@ export function reclaimLock(file, options = {}) {
   durableDirectory(path.dirname(file));
   const bootUuid = options.currentBootUuid !== undefined ? options.currentBootUuid : currentBootUuid();
   const bootEpochMs = options.currentBootEpochMs !== undefined ? options.currentBootEpochMs : currentBootEpochMs();
-  const markerPayload = {
-    pid: process.pid,
-    procStart: processStart(process.pid),
-    processGroup: processGroupOf(process.pid),
-    bootUuid,
-    createdAt: new Date().toISOString(),
-  };
+  const markerPayload = buildLockHolder({ bootUuid });
 
   let markerFd;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -935,24 +889,21 @@ export function reclaimLock(file, options = {}) {
       return null;
     };
 
-    // Row 2: Empty lock file (including from crashed withLock / withLockSync / launch.lock / settings lock).
-    if (raw1.trim() === "") {
+    let holder = null;
+    if (raw1.trim() !== "") {
+      try { holder = JSON.parse(raw1); } catch { holder = null; }
+    }
+    // Empty, truncated, or invalid lock file: reclaim only when no process holds an open descriptor.
+    if (!holder || typeof holder !== "object" || Array.isArray(holder)) {
       const openRes = checkOpen(file);
       if (!openRes.ok || openRes.open) {
-        throw new Error(`operation locked: ${file}; empty lock file still open or descriptor check unproven`);
+        throw new Error(`operation locked: ${file}; empty or corrupt lock file still open or descriptor check unproven`);
       }
-      return { reclaimed: true, reason: "empty-no-descriptors", ...(finishReclaim() ?? {}) };
-    }
-
-    let holder;
-    try { holder = JSON.parse(raw1); }
-    catch { throw new Error(`operation locked: ${file}; corrupt lock record`); }
-    if (!holder || typeof holder !== "object" || Array.isArray(holder)) {
-      throw new Error(`operation locked: ${file}; invalid lock record`);
+      return { reclaimed: true, reason: raw1.trim() === "" ? "empty-no-descriptors" : "corrupt-no-descriptors", ...(finishReclaim() ?? {}) };
     }
 
     // Operation-tagged lock protection: foreign callers cannot reclaim unless proven-dead
-    // operation recovery explicitly authorizes it (Возврат процесса item 4).
+    // operation recovery explicitly authorizes it.
     const callerOpId = options.callerOperationId ?? null;
     if (holder.operationId && callerOpId !== holder.operationId && !options.allowDeadOperationReclaim) {
       throw new Error(`operation locked: ${file}; belongs to operation ${holder.operationId}`);
@@ -962,19 +913,9 @@ export function reclaimLock(file, options = {}) {
     const isLaunchLock = options.isLaunchLock !== undefined
       ? Boolean(options.isLaunchLock)
       : path.basename(file) === "launch.lock";
-    const hasFullIdentity = Number.isInteger(holder.pid) && holder.pid > 0 &&
-      typeof holder.procStart === "string" && holder.procStart.trim().length > 0 &&
-      Number.isInteger(holder.processGroup) && holder.processGroup > 0;
+    const fullIdentity = hasFullLockIdentity(holder);
+    const priorBoot = holderCreatedBeforeCurrentBoot(holder, { bootUuid, bootEpochMs });
 
-    // Row 7: Settings lock with packInstall: true -> lockTreeDead (atomicJson replaces inode, so lsof does not apply).
-    if (isSettingsLock && holder.packInstall === true) {
-      if (!hasFullIdentity || !checkTreeDead(holder)) {
-        throw new Error(`operation locked: ${file}; holder or descendants live/unverified`);
-      }
-      return { reclaimed: true, reason: "settings-pack-install-dead", ...(finishReclaim() ?? {}) };
-    }
-
-    // Row 8: Settings lock WITHOUT packInstall (crash between withLockSync and atomicJson, or regular settings writer).
     if (isSettingsLock && holder.packInstall !== true) {
       const openRes = checkOpen(file);
       if (!openRes.ok || openRes.open) {
@@ -983,137 +924,46 @@ export function reclaimLock(file, options = {}) {
       return { reclaimed: true, reason: "settings-no-descriptors", ...(finishReclaim() ?? {}) };
     }
 
-    // Row 1: Full holder record (pid, procStart, processGroup) -> lockTreeDead.
-    if (hasFullIdentity) {
+    if (fullIdentity) {
       if (!checkTreeDead(holder)) {
         throw new Error(`operation locked: ${file}; holder or descendants live/unverified`);
       }
-      return { reclaimed: true, reason: "lock-tree-dead", ...(finishReclaim() ?? {}) };
+      return { reclaimed: true, reason: isSettingsLock ? "settings-pack-install-dead" : "lock-tree-dead", ...(finishReclaim() ?? {}) };
     }
 
-    // Row 9: launch.lock without procStart/processGroup (e.g. legacy 0.75.1 deploy.mjs:460):
-    // child `gh` may outlive holder -> reclaim ONLY if created before current Mac boot.
     if (isLaunchLock) {
-      if (!holderCreatedBeforeCurrentBoot(holder, { bootUuid, bootEpochMs })) {
+      if (!priorBoot) {
         throw new Error(`operation locked: ${file}; launch.lock lacks start/group and is not from a prior boot`);
       }
       return { reclaimed: true, reason: "launch-lock-prior-boot", ...(finishReclaim() ?? {}) };
     }
 
-    // Rows 5 & 6: Holder without processGroup (including withLockSync { pid, lockId } without start/group):
-    // reclaim ONLY if operation supplies matching group (+ start) and lockTreeDead is true,
-    // OR lock was created before current Mac boot.
     const enriched = enrichHolderFromOperation(holder, options.operation ?? null);
     if (enriched && checkTreeDead(enriched)) {
       return { reclaimed: true, reason: "operation-group-dead", ...(finishReclaim() ?? {}) };
     }
-    if (holderCreatedBeforeCurrentBoot(holder, { bootUuid, bootEpochMs })) {
+    if (priorBoot) {
       return { reclaimed: true, reason: "prior-boot", ...(finishReclaim() ?? {}) };
     }
     throw new Error(`operation locked: ${file}; holder lacks processGroup and is not proven dead`);
   } finally {
     try { fs.closeSync(markerFd); } catch {}
-    try { fs.unlinkSync(marker); syncDir(path.dirname(file)); } catch {}
+    try { if (readJson(marker).lockId === markerPayload.lockId) { fs.unlinkSync(marker); syncDir(path.dirname(file)); } } catch {}
   }
 }
 
-function processState(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
-  try {
-    return execFileSync("ps", ["-p", String(pid), "-o", "state="], {
-      encoding: "utf8", env: utcProcessEnvironment(), stdio: ["ignore", "pipe", "pipe"],
-    }).trim() || null;
-  } catch { return null; }
-}
-
-export function isSyncLockHolderDead(holder, {
-  kill = process.kill,
-  readEpoch = processStartEpoch,
-  readStart = processStart,
-  readState = processState,
-  readBootUuid = currentBootUuid,
-  readBootEpochMs = currentBootEpochMs,
-} = {}) {
-  if (!holder || typeof holder !== "object" || Array.isArray(holder)) return true;
-  if (typeof holder.bootUuid === "string" && BOOT_UUID_RE.test(holder.bootUuid)) {
-    const currentBoot = readBootUuid();
-    if (typeof currentBoot === "string" && BOOT_UUID_RE.test(currentBoot) && holder.bootUuid !== currentBoot) return true;
-  } else if (typeof holder.createdAt === "string") {
-    const createdMs = Date.parse(holder.createdAt);
-    const bootMs = readBootEpochMs();
-    if (Number.isFinite(createdMs) && Number.isFinite(bootMs) && createdMs < bootMs) return true;
-  }
-  if (!Number.isInteger(holder.pid) || holder.pid <= 0) return true;
-  try { kill(holder.pid, 0); }
-  catch (error) { if (error.code !== "EPERM") return true; }
-  const state = readState(holder.pid);
-  if (typeof state === "string" && /^Z/u.test(state)) return true;
-  if (Number.isFinite(holder.procStartEpoch)) {
-    const currentEpoch = readEpoch(holder.pid);
-    if (Number.isFinite(currentEpoch)) return currentEpoch !== holder.procStartEpoch;
-    try { kill(holder.pid, 0); return false; }
-    catch (error) { return error.code !== "EPERM"; }
-  }
-  if (typeof holder.procStart === "string" && holder.procStart.trim()) {
-    const currentStart = readStart(holder.pid);
-    if (currentStart && normalizeLockProcStart(currentStart) !== normalizeLockProcStart(holder.procStart)) return true;
-  }
-  return false;
-}
-
-function readLockRecord(file) {
-  let stat, raw;
-  try {
-    stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.isSymbolicLink()) return { missing: false, invalid: true, stat, raw: null, holder: null };
-    raw = fs.readFileSync(file, "utf8");
-  } catch (error) {
-    if (error.code === "ENOENT") return { missing: true };
-    throw error;
-  }
-  try { return { missing: false, invalid: false, stat, raw, holder: JSON.parse(raw) }; }
-  catch { return { missing: false, invalid: true, stat, raw, holder: null }; }
-}
-
-function tryReclaimDeadSyncLock(file, myHolder, lockChecks = {}) {
-  const initial = readLockRecord(file);
-  if (initial.missing) return true;
-  if (!initial.invalid && !isSyncLockHolderDead(initial.holder, lockChecks)) return false;
-
-  const reclaimFile = `${file}.reclaim`;
-  const reclaimHolder = { ...myHolder, lockId: crypto.randomUUID(), createdAt: new Date().toISOString() };
-  let rfd;
-  try {
-    ({ fd: rfd } = createLockFileAtomically(reclaimFile, reclaimHolder));
-  } catch (error) {
-    if (error.code !== "EEXIST") throw error;
-    const marker = readLockRecord(reclaimFile);
-    if (!marker.missing && (marker.invalid || isSyncLockHolderDead(marker.holder, lockChecks))) {
-      const verify = readLockRecord(reclaimFile);
-      if (!verify.missing && verify.stat.dev === marker.stat.dev && verify.stat.ino === marker.stat.ino && verify.raw === marker.raw) {
-        try { fs.unlinkSync(reclaimFile); syncDir(path.dirname(reclaimFile)); }
-        catch (e) { if (e.code !== "ENOENT") throw e; }
-      }
-    }
-    return false;
-  }
-  try {
-    const current = readLockRecord(file);
-    if (current.missing) return true;
-    if (!current.invalid && !isSyncLockHolderDead(current.holder, lockChecks)) return false;
-    try { fs.unlinkSync(file); syncDir(path.dirname(file)); }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
-    return true;
-  } finally {
-    try { fs.closeSync(rfd); } catch {}
-    try { if (readJson(reclaimFile).lockId === reclaimHolder.lockId) { fs.unlinkSync(reclaimFile); syncDir(path.dirname(reclaimFile)); } } catch {}
-  }
+// Fast read-only check before entering reclaimLock during contended withLockSync retries:
+// avoids creating/unlinking .reclaim while a live holder with full identity owns the lock.
+function isClearlyLiveLock(file) {
+  let holder;
+  try { holder = readJson(file); } catch { return false; }
+  if (!hasFullLockIdentity(holder)) return false;
+  return !lockTreeDead(holder);
 }
 
 // A short synchronous critical section on a lock file of the same shape as withLock, retried with a bounded backoff
-// while another holder has it (MONO-483: every read-modify-write of review-retries.json). Throws ELOCKED after the bound.
-// When reclaimDead is true (e.g. workers.lock), dead holders (prior boot, dead/zombie/reused PID, corrupt file) are
-// reclaimed atomically via a .reclaim guard while live holders are awaited up to waitMs.
+// while another holder has it. Throws ELOCKED after the bound. When reclaimDead is true, dead/prior-boot/closed-corrupt
+// holders are reclaimed atomically through reclaimLock while live holders are awaited up to waitMs.
 export function withLockSync(file, action, {
   tries = 50,
   delayMs = 100,
@@ -1121,27 +971,17 @@ export function withLockSync(file, action, {
   waitMs = 30_000,
   pollMs = 25,
   maxPollMs = 250,
-  lockChecks = undefined,
-  onWait = undefined,
   operationId = null,
   bootUuid = undefined,
 } = {}) {
   durableDirectory(path.dirname(file));
-  const holder = {
-    pid: process.pid,
-    procStart: processStart(process.pid),
-    procStartEpoch: processStartEpoch(process.pid),
-    processGroup: processGroupOf(process.pid),
-    lockId: crypto.randomUUID(),
-    bootUuid: bootUuid !== undefined ? bootUuid : currentBootUuid(),
-    ...(operationId ? { operationId } : {}),
-    createdAt: new Date().toISOString(),
-  };
+  const holder = buildLockHolder({ operationId, bootUuid });
   const deadline = reclaimDead ? Date.now() + waitMs : 0;
+  const effectiveBootEpochMs = reclaimDead ? currentBootEpochMs() : null;
   // Write and fsync the temp lock file once before the retry loop so contended retries
   // only attempt atomic hard-link without creating/fsyncing a new temp file per retry.
   const temp = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  const fd = fs.openSync(temp, "wx+", 0o600);
+  let fd = fs.openSync(temp, "wx+", 0o600);
   let linked = false;
   let waitStep = 0;
   try {
@@ -1155,14 +995,30 @@ export function withLockSync(file, action, {
       } catch (error) {
         if (error.code !== "EEXIST") throw error;
         if (reclaimDead) {
-          if (tryReclaimDeadSyncLock(file, holder, lockChecks)) continue;
+          if (!isClearlyLiveLock(file)) {
+            let taken = null;
+            try {
+              taken = reclaimLock(file, {
+                ...(operationId ? { callerOperationId: operationId } : {}),
+                currentBootUuid: holder.bootUuid,
+                currentBootEpochMs: effectiveBootEpochMs,
+                replaceWith: holder,
+              });
+            } catch {}
+            if (taken?.replaced) {
+              try { fs.closeSync(fd); } catch {}
+              fd = taken.fd;
+              linked = true;
+              break;
+            }
+            if (taken?.missing) continue;
+          }
           if (Date.now() >= deadline) {
             const locked = new Error(`operation locked: ${file}; retry after the holder completes`);
             locked.code = "ELOCKED";
             throw locked;
           }
           waitStep += 1;
-          if (typeof onWait === "function" && onWait({ file, attempt: waitStep, holder }) === true) continue;
           const remaining = Math.max(1, deadline - Date.now());
           const stepDelay = Math.min(pollMs * waitStep, maxPollMs, remaining);
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, stepDelay);
@@ -1203,19 +1059,7 @@ export function tryDescriptorLock(fd, { exclusive = false, label = "file lock" }
 
 export async function withLock(file, action, { reclaim = false, reclaimOptions = null, operationId = null, bootUuid = undefined } = {}) {
   durableDirectory(path.dirname(file));
-  const processGroup = processGroupOf(process.pid);
-  const hostname = (() => { try { return os.hostname().trim(); } catch { return ""; } })();
-  const holder = {
-    pid: process.pid,
-    ...(hostname ? { hostname } : {}),
-    procStart: processStart(process.pid),
-    procStartEpoch: processStartEpoch(process.pid),
-    processGroup,
-    lockId: crypto.randomUUID(),
-    bootUuid: bootUuid !== undefined ? bootUuid : currentBootUuid(),
-    ...(operationId ? { operationId } : {}),
-    createdAt: new Date().toISOString(),
-  };
+  const holder = buildLockHolder({ operationId, bootUuid, includeHostname: true });
   let fd = null;
   if (reclaim && fs.existsSync(file)) {
     // Gapless atomic in-place takeover under .reclaim when replacing a dead lock (T6 «Гибель»):
@@ -1256,17 +1100,6 @@ export async function withLock(file, action, { reclaim = false, reclaimOptions =
     try { if (fs.existsSync(file) && readJson(file).lockId === holder.lockId) { fs.unlinkSync(file); syncDir(path.dirname(file)); } } catch {}
   }
 }
-export function flags(args) {
-  const result = {};
-  for (let i = 0; i < args.length; i++) {
-    const key = args[i];
-    if (!key.startsWith("--") || Object.hasOwn(result, key.slice(2))) throw new Error(`invalid argument ${key}`);
-    if (key === "--help") { result.help = true; continue; }
-    if (!args[i + 1] || args[i + 1].startsWith("--")) throw new Error(`missing value ${key}`);
-    result[key.slice(2)] = args[++i];
-  }
-  return result;
-}
 export function identity(value) {
   return typeof value?.packVersion === "string" && value.packVersion.length > 0 &&
     (value.sourceCommit === undefined || (typeof value.sourceCommit === 'string' && /^[a-f0-9]{40}$/.test(value.sourceCommit))) && Number.isInteger(value.surfaceRevision) && value.surfaceRevision > 0;
@@ -1277,12 +1110,11 @@ export function requireCompatiblePack(installed, expected) {
     throw new Error(`surfaceRevision expected ${expected.surfaceRevision} but installed ${installed.surfaceRevision}; start a new attempt`);
 }
 // MONO-483: a narrow list of network failure signs in a CLI's error text (unresolved host, reset or dropped connection).
-export const NETWORK_SIGNS = /could not resolve host|failed to lookup address|getaddrinfo|ENOTFOUND|EAI_AGAIN|nodename nor servname|name or service not known|temporary failure in name resolution|dns error|ECONNRESET|connection reset|ECONNABORTED|connection aborted|ECONNREFUSED|connection refused|ENETUNREACH|network is unreachable|EHOSTUNREACH|socket hang up|stream disconnected|error sending request|connection closed before/i;
+const NETWORK_SIGNS = /could not resolve host|failed to lookup address|getaddrinfo|ENOTFOUND|EAI_AGAIN|nodename nor servname|name or service not known|temporary failure in name resolution|dns error|ECONNRESET|connection reset|ECONNABORTED|connection aborted|ECONNREFUSED|connection refused|ENETUNREACH|network is unreachable|EHOSTUNREACH|socket hang up|stream disconnected|error sending request|connection closed before/i;
 // MONO-504: the environmental causes of a model CLI failure: an overloaded model, a rate limit, the network. They are read
 // only from an error message or an error event, never from the model's own output.
 // MONO-1245: `usage-limit` is a spent subscription limit (it lasts until its reset); `rate-limit` is a short 429.
-export const USAGE_LIMIT = "usage-limit";
-export const INFRA_CAUSES = Object.freeze(["capacity", "rate-limit", USAGE_LIMIT, "network"]);
+const USAGE_LIMIT = "usage-limit";
 // 529 and 429 count only as an HTTP status or the provider's own error type or message, never as a bare number in prose;
 // a tool's own limit (search, files) is not the model's.
 const httpStatus = code => new RegExp(`(?:\\bstatus(?: code)?[:=]?\\s*|"status"\\s*:\\s*|\\bHTTP(?:/[\\d.]+)?\\s+)${code}\\b`, "i");
@@ -1291,11 +1123,10 @@ const CAPACITY = [httpStatus(529), /\bmodel is (?:currently )?at capacity\b|\bov
 const RATE_LIMIT = [httpStatus(429), /\brate_limit_error\b|\b429 too many requests\b|\brate limit reached for \S+ in organization\b|\bRESOURCE_EXHAUSTED\b/i];
 const USAGE_SPENT = /\byou['’]ve hit your (?!rate )(?:[\w-]+ ){0,3}limit\b|\bclaude ai usage limit reached\b|\b(?:individual|third-party|model) quota reached\b|\byour workspace is out of credits\b|\byou hit your spend cap\b/i;
 // MONO-548 (U5): the installed CLI did not run the pinned model (Claude Code does not know it, or the provider has no such
-// model). An environmental cause too, but not an outage: resuming repeats it. The attempt after it does not count; the
-// owner updates the CLI or pins an earlier model. `[claude-code:unrecognized_model]` is Claude Code's own stderr line.
+// model). `[claude-code:unrecognized_model]` is Claude Code's own stderr line.
 export const MODEL_CAUSE = "model";
 const MODEL_UNAVAILABLE = [/\[claude-code:unrecognized_model\]/, /\bissue with the selected model\b/i, /\bmodel\b[^\n]{0,80}\bdoes not exist or you do not have access\b/i];
-export function infraCause(message) {
+function infraCause(message) {
   const text = String(message ?? "");
   if (CAPACITY.some(sign => sign.test(text))) return "capacity";
   if (USAGE_SPENT.test(text)) return USAGE_LIMIT;
@@ -1303,29 +1134,10 @@ export function infraCause(message) {
   if (MODEL_UNAVAILABLE.some(sign => sign.test(text))) return MODEL_CAUSE;
   return NETWORK_SIGNS.test(text) ? "network" : null;
 }
-// A failure with the time its limit resets (epoch ms): Claude names an absolute time, Antigravity one counted from the
-// failure, Codex the local time of this machine.
-const failureOf = (cause, resetsAt = null) => cause ? { cause, resetsAt } : null;
-function messageFailure(message, at) {
-  const cause = infraCause(message);
-  return failureOf(cause, cause === USAGE_LIMIT ? resetIn(message, at) ?? resetOn(message, at) : null);
-}
-function resetIn(message, at) {
-  const left = /\bresets in ((?:\d+[dhms]\s*)+)/i.exec(message)?.[1];
-  const seconds = { d: 86_400, h: 3600, m: 60, s: 1 };
-  return left ? at + [...left.matchAll(/(\d+)([dhms])/gi)].reduce((sum, [, count, unit]) => sum + count * seconds[unit.toLowerCase()], 0) * 1000 : null;
-}
-// Codex: "try again at 3:42 PM" for today, "try again at Dec 27th, 2026 3:42 PM" for another day. It cuts the seconds,
-// so the limit is surely open a minute later.
-function resetOn(message, at) {
-  const [, month, date, year, time] = /\btry again at (?:([a-z]{3}) (\d{1,2})[a-z]{2}, (\d{4}) )?(\d{1,2}:\d{2} [ap]m)\b/i.exec(message) ?? [];
-  return time ? Date.parse(`${month ? `${month} ${date}, ${year}` : new Date(at).toDateString()} ${time}`) + 60_000 || null : null;
-}
 const statusCause = status => status === 529 ? "capacity" : status === 429 ? "rate-limit" : status === 404 ? MODEL_CAUSE : null;
 const typeCause = type => type === "overloaded_error" ? "capacity" : type === "rate_limit_error" ? "rate-limit" : type === "not_found_error" ? MODEL_CAUSE : null;
 // A CLI's stderr: the same provider-only rules, line by line; a line about a tool's failure is the tool's, not the model's.
-const stderrFailure = (stderr, at) => messageFailure(String(stderr ?? "").split("\n").filter(line => !/\btool\b/i.test(line)).join("\n"), at);
-export const stderrInfraCause = stderr => stderrFailure(stderr)?.cause ?? null;
+export const stderrInfraCause = stderr => infraCause(String(stderr ?? "").split("\n").filter(line => !/\btool\b/i.test(line)).join("\n"));
 // A Codex exec --json stream that failed its turn: a top-level error, a failed turn, or an error item
 // that is not a warning. Codex reports startup notices (unstable features, marketplace refresh) as
 // error items with severity "warning"; they do not fail the turn.
@@ -1333,10 +1145,6 @@ export function codexTurnFailed(events) {
   return events.some(event => event?.type === "error" || event?.type === "turn.failed" ||
     (event?.item?.type === "error" && event.item.severity !== "warning"));
 }
-// The failure a CLI's JSONL event stream (Codex exec --json, Claude stream-json) ended on: only its last CLI event counts
-// (an error, a failed turn, a retry or an error result) after the latest worker instance; anything later means it was not the end.
-export const streamFailureCause = stdout => streamFailure(stdout)?.cause ?? null;
-export const cliFailure = (stdout, stderr, at = Date.now()) => streamFailure(stdout, at) ?? stderrFailure(stderr, at);
 // Claude Code writes its idle state after the result of every run, a failed one too.
 const isIdleNotice = event => event?.type === "system" && event.subtype === "session_state_changed";
 // Claude's latest word on the subscription limit in this run: the rejected window, or null. Other statuses come in ordinary work.
@@ -1348,7 +1156,8 @@ function rejectedLimit(lines, end) {
   }
   return null;
 }
-function streamFailure(stdout, at) {
+// The failure a CLI's JSONL event stream (Codex exec --json, Claude stream-json) ended on: only its last CLI event counts.
+export function streamFailureCause(stdout) {
   const lines = String(stdout ?? "").split("\n");
   for (let i = lines.length - 1; i >= 0; i--) {
     if (!lines[i].trim()) continue;
@@ -1356,53 +1165,26 @@ function streamFailure(stdout, at) {
     let event; try { event = JSON.parse(lines[i]); } catch { return null; }
     if (!event || typeof event !== "object") return null;
     if (isIdleNotice(event)) continue;
-    if (event.type === "turn.failed") return messageFailure(event.error?.message, at);
-    if (event.type === "error") return messageFailure(event.message, at);
-    if (event.type === "system" && event.subtype === "api_retry") return failureOf(statusCause(event.error_status));
+    if (event.type === "turn.failed") return infraCause(event.error?.message);
+    if (event.type === "error") return infraCause(event.message);
+    if (event.type === "system" && event.subtype === "api_retry") return statusCause(event.error_status);
     // A Claude result counts only by its provider status or error type, never by its text; the text only tells a spent
     // limit from a short 429. A run cut before its result ends on the refusal itself.
     const cut = event.type === "rate_limit_event" || (event.type === "assistant" && event.message?.model === "<synthetic>");
     if (event.type === "result" || cut) {
       const cause = event.is_error === true ? statusCause(event.api_error_status) ?? typeCause(event.error?.type) : null;
-      if (cause !== "rate-limit" && !cut) return failureOf(cause);
-      const limit = rejectedLimit(lines, i);
-      if (limit) return failureOf(USAGE_LIMIT, Number.isFinite(limit.resetsAt) ? limit.resetsAt * 1000 : null);
-      return failureOf(cause && USAGE_SPENT.test(String(event.result ?? "")) ? USAGE_LIMIT : cause);
+      if (cause !== "rate-limit" && !cut) return cause;
+      if (rejectedLimit(lines, i)) return USAGE_LIMIT;
+      return cause && USAGE_SPENT.test(String(event.result ?? "")) ? USAGE_LIMIT : cause;
     }
     if (event.event === "result") {
       if (event.result?.status !== "ERROR") return null;
-      return /\binvalid model selection\b/i.test(String(event.result?.error ?? "")) ? failureOf(MODEL_CAUSE) : messageFailure(event.result?.error, at);
+      return /\binvalid model selection\b/i.test(String(event.result?.error ?? "")) ? MODEL_CAUSE : infraCause(event.result?.error);
     }
     // Any other event (more work, or a pack line such as a resumed worker instance) means the failure was not the end.
     return null;
   }
   return null;
-}
-function logTail(file, bytes, offset) {
-  const size = fs.statSync(file).size;
-  if (size <= offset) return "";
-  const start = Math.max(offset, size - bytes), buffer = Buffer.alloc(size - start);
-  const fd = fs.openSync(file, "r");
-  try { fs.readSync(fd, buffer, 0, buffer.length, start); } finally { fs.closeSync(fd); }
-  const text = buffer.toString("utf8");
-  return start > offset ? text.slice(text.indexOf("\n") + 1) : text;
-}
-// Why a worker died, from the last 64 KB of its attempt log: capacity | rate-limit | usage-limit | network | model | other; null when
-// unreadable. `model`: the run ended on an error result and Claude Code's stderr beside the log named the model unknown.
-export const workerDeathCause = (logFile, bytes, offsets) => workerDeath(logFile, bytes, offsets)?.cause ?? null;
-// The same with `resetsAt`: when a spent limit resets (epoch ms), null when the refusal names no such time.
-export function workerDeath(logFile, bytes = 64 * 1024, { logOffset = 0, stderrOffset = 0 } = {}, at = Date.now()) {
-  let text, failedAt;
-  // The refusal counts its reset from the failure, and the log may be read a day later.
-  try { text = logTail(logFile, bytes, logOffset); failedAt = Math.min(at, fs.statSync(logFile).mtimeMs); } catch { return null; }
-  const found = streamFailure(text, Math.floor(failedAt));
-  if (found) return found;
-  try {
-    const event = text.split("\n").filter(line => line.trim()).map(line => { try { return JSON.parse(line); } catch { return null; } }).findLast(item => !isIdleNotice(item));
-    if (logFile.endsWith(".jsonl") && event?.type === "result" && event.is_error === true &&
-        MODEL_UNAVAILABLE[0].test(logTail(logFile.replace(/\.jsonl$/, ".stderr.log"), bytes, stderrOffset))) return failureOf(MODEL_CAUSE);
-  } catch {}
-  return failureOf("other");
 }
 // The orchestrator state root of this host: MONO_WORKFLOW_STATE_ROOT, otherwise the Mono folder of the home.
 export function stateRoot(env = process.env, home = os.homedir()) {
@@ -1410,8 +1192,6 @@ export function stateRoot(env = process.env, home = os.homedir()) {
 }
 // Verification gets its own workspace and temp. Drop live orchestration paths
 // and attempt identity at both the gate and the pack's verification runner.
-export const NO_GIT_AUTO_MAINTENANCE_ARGS = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
-
 export function disableGitAutoMaintenance(env = {}) {
   const next = { ...env };
   const raw = Number(next.GIT_CONFIG_COUNT);
@@ -1468,11 +1248,10 @@ export { shipBotMode } from "./settings.mjs";
 export function deliveryConfig(source) { return settingsDeliveryConfig(source); }
 
 export const RISK_KEYS = ['tiny', 'standard', 'deep', 'risky', 'riskyCritical'];
-const NATIVE_PROVIDERS = { claude: 'anthropic', codex: 'openai', antigravity: 'google', kimi: 'moonshot', pi: 'openai' };
+const NATIVE_PROVIDERS = { claude: 'anthropic', codex: 'openai', antigravity: 'google' };
 const EFFORTS = {
   claude: ['low', 'medium', 'high', 'xhigh', 'max'], codex: ['low', 'medium', 'high', 'xhigh', 'max'],
   antigravity: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
-  kimi: ['on', 'off'], pi: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'],
 };
 const need = (condition, message) => { if (!condition) throw new Error(`models: ${redactError(message)}`); };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -1557,13 +1336,9 @@ export function providerFor(value, engine, role) {
       `${role}.provider.endpoint must not contain credential-shaped path segments`);
   }
   need(value.credentialEnv === null || (typeof value.credentialEnv === 'string' && /^[A-Z][A-Z0-9_]*$/.test(value.credentialEnv)), `${role}.provider.credentialEnv must be a variable name`);
-  if (engine === 'pi') {
-    need(['openai', 'xai', 'google', 'minimax'].includes(value.id), `${role}: unsupported pi provider`);
-    need(value.id === 'openai' || value.endpoint === null, `${role}: pi provider endpoint override unsupported`);
-  }
   const native = NATIVE_PROVIDERS[engine];
   if (value.id !== native || value.endpoint !== null) need(value.credentialEnv !== null, `${role}: external provider requires credentialEnv`);
-  if (['claude', 'codex', 'antigravity', 'kimi'].includes(engine) && value.id !== native) need(value.endpoint !== null, `${role}: external provider requires endpoint`);
+  if (['claude', 'codex', 'antigravity'].includes(engine) && value.id !== native) need(value.endpoint !== null, `${role}: external provider requires endpoint`);
   return { provider: { id: value.id, endpoint: value.endpoint }, credentialEnv: value.credentialEnv };
 }
 function checkCredentialFields(value, location = '') {
@@ -1628,7 +1403,7 @@ function modelState(config, skillsRoot, host = 'codex', { legacyPins = false } =
     const family = Object.keys(models.families).find(name => models.families[name] === engine);
     const pack = spec[family];
     // Before family defaults were introduced, review roles accepted an explicit model of the other family.
-    const legacyEngines = spec.defaultFamily !== undefined ? [] : role === 'autoreview' ? ['kimi', 'pi', 'codex']
+    const legacyEngines = spec.defaultFamily !== undefined ? [] : role === 'autoreview' ? ['codex']
       : ['code-review', 'code-review-checker'].includes(role) ? Object.values(models.families) : [];
     const gptEngineHint = override.transport === undefined && typeof override.engine === 'string' &&
       override.engine.toLowerCase() === 'gpt' && (spec.gpt || (spec.extraEngines ?? legacyEngines).includes('codex'))
@@ -1658,10 +1433,6 @@ function modelState(config, skillsRoot, host = 'codex', { legacyPins = false } =
     }
     const native = NATIVE_PROVIDERS[engine];
     Object.assign(route, providerFor(override.provider ?? { id: native, endpoint: null, credentialEnv: null }, engine, role));
-    if (engine === 'pi') {
-      need(!route.model.includes('/') || route.model.startsWith(route.provider.id + '/'), `${role}: pi model/provider mismatch`);
-      if (!route.model.includes('/')) route.model = route.provider.id + '/' + route.model;
-    }
     if (role === 'second-voice') need(route.provider.id === native && route.provider.endpoint === null,
       `${role}: requires a native ${engine} route`);
     roles[role] = route;
@@ -1694,8 +1465,7 @@ function reviewEngine(model) {
 // A model's own family whatever engine runs it: Claude inside Antigravity is still Claude.
 const modelEngine = route => reviewEngine(route.model) ?? route.engine;
 export const modelFamily = (route, _packRoot = runtimePackRoot()) => route ? engineFamily(modelEngine(route)) : null;
-export const modelProvider = (route, _packRoot = runtimePackRoot()) => NATIVE_PROVIDERS[modelEngine(route)];
-export function reviewFamilies(roles, _packRoot, { legacyPins = false } = {}) {
+function reviewFamilies(roles, _packRoot, { legacyPins = false } = {}) {
   for (const role of REVIEW_ROUND_ROLES) {
     const { engine, model, provider, credentialEnv } = roles[role];
     if (!legacyPins && engine === 'antigravity' && SHORT_CLAUDE_MODEL.test(model)) {
@@ -1791,17 +1561,6 @@ export function resolveWorkerRole(role, config, transport, { packRoot, skillsRoo
 export function baseModelConfig(worktree, base) {
   return readBaseConfig(worktree, base);
 }
-// MONO-548 (U9): the model settings of an attempt: the main file and the choices file at the same commit, the choices
-// laid over before any role resolves; `configDigest` stays the main file's. Launch, the pin check and the review use it.
-// Pins built this way say so (`modelRoutes.choices: true`); pins without it were built from the main file alone and keep
-// that rule (`choices: false`) until their attempt ends.
-// MONO-822: `personalRoles` are the personal profile's entries the attempt started with, laid over last; the live profile
-// file is never read here.
-export function attemptModelConfig(worktree, base, { choices = true, personalRoles = {}, packRoot } = {}) {
-  const raw = readBaseConfig(worktree, base);
-  const merged = choices ? overlayChoices(raw, readBaseConfig(worktree, base, CHOICES_FILE, null)) : raw;
-  return { raw, configDigest: digest(raw), ...layPersonalRoles({ raw, merged }, personalRoles, packRoot && packLayout(packRoot).root, { transport: null }) };
-}
 // Legacy `orchestration.transport` is inert for visible roles; only an explicit caller-supplied `transport` applies.
 export function layPersonalRoles({ raw, merged }, personalRoles, packRoot, { transport = null } = {}) {
   const pinned = transport ?? null, sources = {};
@@ -1813,38 +1572,8 @@ export function layPersonalRoles({ raw, merged }, personalRoles, packRoot, { tra
   }
   return { config, sources, transport: personalWorker ? null : pinned, personalWorker };
 }
-// Launch pins bind the worker and the review round roles; a launch prepared by an older pack pinned the
-// legacy reviewer instead (legacyReviewer), and both shapes stay valid until that attempt ends.
 export const REVIEW_ROUND_ROLES = ['code-review', 'code-review-checker'];
 export const wholeConfigRole = role => WORKER_ROLES.includes(role) || REVIEW_ROUND_ROLES.includes(role);
-export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, choices = true, workerTransport, personalRoles, pinnedRoute, pinnedRoles, ...options } = {}) {
-  const { config, configDigest } = attemptModelConfig(worktree, base, { choices, personalRoles, packRoot: options.packRoot ?? options.skillsRoot });
-  need(['worker-default', 'worker-complex', 'worker-claude', 'second-voice'].includes(role), 'unsupported launch role');
-  const pinned = [...new Set([role, ...(legacyReviewer ? ['autoreview'] : REVIEW_ROUND_ROLES)])];
-  const pinFor = name => pinnedRoles?.[name] ?? (name === role ? pinnedRoute : undefined);
-  const resolveAll = legacyPins => Object.fromEntries(pinned.map(name => {
-    const pin = pinFor(name);
-    const routeOptions = { ...options, configDigest, legacyPins, ...(pin ? { pinnedRoute: pin } : {}) };
-    return [name, workerTransport && name === role
-      ? resolveWorkerRole(name, config, workerTransport, routeOptions)
-      : resolveRole(name, config, routeOptions)];
-  }));
-  const hasAllPins = pinnedRoles ? pinned.every(name => Boolean(pinFor(name)?.fingerprint)) : Boolean(pinnedRoute?.fingerprint);
-  const matches = candidate => pinned.every(name => {
-    const pin = pinFor(name);
-    return !pin ? !pinnedRoles : candidate[name]?.fingerprint === pin.fingerprint;
-  });
-  let roles, currentError = null;
-  try { roles = resolveAll(false); } catch (error) { currentError = error; }
-  if (hasAllPins && (currentError || !matches(roles))) {
-    try {
-      const legacy = resolveAll(true);
-      if (matches(legacy)) { roles = legacy; currentError = null; }
-    } catch {}
-  }
-  if (currentError) throw currentError;
-  return { base, configDigest, ...(choices ? { choices: true } : {}), ...(workerTransport ? { workerTransport } : {}), ...(personalRoles ? { personalRoles } : {}), roles };
-}
 
 const EXPLICIT_SECRET_ENV = new Set([
   'GH_TOKEN', 'GITHUB_TOKEN',
@@ -2005,12 +1734,4 @@ export function sanitizeUrlCredentials(rawUrl, env = process.env) {
 export const DOCS_ONLY_PATH = /^(?:docs\/(?:.+\.md|sources\.lock\.json)|plans\/.+\.md|changelog\.d\/[^/]+\.md)$/;
 export function isDocsOnlyDiff(files) {
   return Array.isArray(files) && files.length > 0 && files.every((file) => typeof file === "string" && DOCS_ONLY_PATH.test(file));
-}
-
-if (isMain(import.meta.url)) {
-  try {
-    const args = flags(process.argv.slice(2));
-    if (args.help) console.log('Usage: runtime.mjs --role <launch-role> --worktree <repo> --base <commit> [--skills-root <root>] (print modelRoutes; no launch)');
-    else console.log(JSON.stringify(resolveModelRoutes(args.worktree, args.base, args.role, { skillsRoot: args['skills-root'] }), null, 2));
-  } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

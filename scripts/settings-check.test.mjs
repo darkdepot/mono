@@ -14,7 +14,6 @@ import crypto from 'node:crypto';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults, readSettings, writeChoice, isOldShape, settingsLockFile } from './settings.mjs';
 import * as settingsCheckModule from './settings-check.mjs';
 import { settingsCheck, settingsApply, settingsChoose, readersState, rewritePlan, packVersion } from './settings-check.mjs';
-import { probeLoginStatus } from './login-preflight.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { latestDesignApproval } from './design-artifacts.mjs';
 import { chainStub } from './fixtures/workbench.mjs';

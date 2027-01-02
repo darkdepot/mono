@@ -8,10 +8,10 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { resolveModelRoutes, resolveWorkerRole, resolveRole, attemptModelConfig, digest, workerDeathCause, stderrInfraCause, streamFailureCause, MODEL_CAUSE, WORKER_ROLES, REVIEW_ROUND_ROLES } from './runtime.mjs';
-import { CONFIG_FILE, CHOICES_FILE } from './settings.mjs';
+import { resolveWorkerRole, resolveRole, layPersonalRoles, stderrInfraCause, streamFailureCause, MODEL_CAUSE, WORKER_ROLES, REVIEW_ROUND_ROLES } from './runtime.mjs';
+import { CONFIG_FILE, CHOICES_FILE, overlayChoices, readBaseConfig } from './settings.mjs';
 import { activeProfile, attemptPersonalRoles, takesProfile } from './model-profiles.mjs';
-import { selectWorkerAttempt, sessionModel } from './model-routing.mjs';
+import { selectWorkerAttempt, sessionModel, workerLaunch } from './model-routing.mjs';
 import { agentRoute, launchView, prepareAgentLaunch } from './agent-launch.mjs';
 import { ROLE_LABELS, settingsView } from './settings-show.mjs';
 import { modelMismatch } from './login-preflight.mjs';
@@ -64,68 +64,6 @@ function product(root) {
     },
   };
 }
-test('С3: an alias launches as the pack model and manual pins stay pinned after the pack moves', t => {
-  const root = scratch(t), before = pack(root, 'pack-before');
-  const after = pack(root, 'pack-after', settings => {
-    settings.models.roles['worker-default'].gpt.model = 'gpt-fixture-next';
-    settings.models.roles['code-review'].gpt.model = 'gpt-fixture-review-next';
-  });
-  const p = product(root);
-  const config = { models: { roles: { 'worker-default': { model: 'gpt-latest' }, 'code-review': { model: 'gpt-latest' } } } };
-  const base = p.commit({ [CONFIG_FILE]: config });
-  const pins = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: before });
-  assert.equal(pins.roles['worker-default'].model, packModel('worker-default', 'gpt'), 'the pin holds the name, not the alias');
-  assert.equal(pins.roles['code-review'].model, packModel('code-review', 'gpt'), 'the reviewer follows its own role');
-  assert.equal(pins.configDigest, digest(config), 'configDigest is the main file');
-  const next = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: after });
-  assert.equal(next.roles['worker-default'].model, 'gpt-fixture-next');
-  assert.equal(next.roles['code-review'].model, 'gpt-fixture-review-next');
-  const pinnedGpt = 'gpt-fixture-pinned';
-  const named = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { model: pinnedGpt } } } } });
-  assert.equal(resolveModelRoutes(p.repo, named, 'worker-default', { packRoot: after }).roles['worker-default'].model, pinnedGpt);
-  const olderPack = pack(root, 'pack-older', settings => {
-    settings.models.roles['worker-default'].gpt.model = pinnedGpt;
-  });
-  assert.equal(resolveModelRoutes(p.repo, named, 'worker-default', { packRoot: olderPack }).roles['worker-default'].model, pinnedGpt);
-  assert.equal(resolveModelRoutes(p.repo, named, 'worker-default', { packRoot: after }).roles['worker-default'].model, pinnedGpt);
-});
-
-test('the choices file joins routes and pins from the same base; configDigest stays the main file\'s', t => {
-  const root = scratch(t), own = pack(root, 'pack'), p = product(root);
-  const main = { models: { roles: { 'worker-default': { model: packModel('worker-default', 'gpt'), effort: 'high' } } } };
-  const first = p.commit({ [CONFIG_FILE]: main });
-  const early = resolveModelRoutes(p.repo, first, 'worker-default', { packRoot: own });
-  const second = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: REVIEWER } } } } });
-  const chosen = resolveModelRoutes(p.repo, second, 'worker-default', { packRoot: own });
-  assert.equal(chosen.roles['code-review'].model, REVIEWER);
-  assert.equal(chosen.configDigest, early.configDigest, 'producer and verifier bind the main file only');
-  assert.equal(chosen.configDigest, attemptModelConfig(p.repo, second).configDigest);
-  assert.equal(chosen.choices, true, 'new pins say they were built with the choices file');
-  const old = resolveModelRoutes(p.repo, second, 'worker-default', { packRoot: own, choices: false });
-  assert.equal(Object.hasOwn(old, 'choices'), false);
-  assert.equal(old.roles['code-review'].model, packModel('code-review', 'claude'), 'the old rule ignores the choices file');
-  const third = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: OPUS } } } } });
-  const now = attemptModelConfig(p.repo, third).config;
-  assert.equal(resolveReviewRoles(now, own)['code-review'].model, OPUS, 'a new run takes the new choice');
-  const fourth = p.commit({ [CHOICES_FILE]: { models: { roles: { 'worker-default': { model: 'gpt-latest' } } } } });
-  assert.equal(resolveModelRoutes(p.repo, fourth, 'worker-default', { packRoot: own }).roles['worker-default'].model, packModel('worker-default', 'gpt'));
-});
-
-test('U3: launch pins accept both review roles on Claude; pair records change nothing', t => {
-  const root = scratch(t), own = pack(root, 'pack'), p = product(root);
-  const same = { models: { roles: { 'code-review-checker': { engine: 'claude', model: packModel('code-review-checker', 'claude'), effort: 'high' } } } };
-  const base = p.commit({ [CONFIG_FILE]: same });
-  const pinned = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: own });
-  assert.equal(pinned.roles['code-review'].engine, 'claude');
-  assert.equal(pinned.roles['code-review-checker'].engine, 'claude');
-  const withRecords = { models: { ...same.models, pairingAccepted: [{ producer: { role: 'worker-default' }, reviewer: {}, riskClasses: [], linearDecision: 'x', by: 'x', date: 'x' }] } };
-  const current = resolveModelRoutes(p.repo, p.commit({ [CONFIG_FILE]: withRecords }), 'worker-default', { packRoot: own });
-  assert.equal(current.roles['code-review'].model, pinned.roles['code-review'].model);
-  const sameWorker = p.commit({ [CONFIG_FILE]: { models: { roles: { 'code-review': { model: 'gpt-latest' } } } } });
-  const routes = resolveModelRoutes(p.repo, sameWorker, 'worker-default', { packRoot: own });
-  assert.equal(routes.roles['worker-default'].engine, routes.roles['code-review'].engine);
-});
-
 // The owner's live profile file, in the test's own folder.
 function liveProfile(t, root) {
   const previous = process.env.MONO_MODEL_PROFILES_FILE;
@@ -134,106 +72,47 @@ function liveProfile(t, root) {
   return value => value === null ? fs.rmSync(file, { force: true })
     : fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify({ active: 'a', previous: null, profiles: { a: { roles: {} }, ...value } }));
 }
-// A new attempt: one read of the profile, then the transport and the pins from its record.
-function resolveWorkerPins(req) {
-  const saved = req.modelRoutes;
-  const personalRoles = saved ? saved.personalRoles : attemptPersonalRoles(req.role ?? 'worker-default', req.personalProfile);
-  const { config, ...modelOptions } = attemptModelConfig(req.worktree, req.base, { choices: saved ? Boolean(saved.choices) : true, personalRoles, packRoot: req.packRoot });
-  const attempt = selectWorkerAttempt(config, req.role, { ...modelOptions, packRoot: req.packRoot });
-  const resolved = resolveModelRoutes(req.worktree, req.base, attempt.role, {
-    packRoot: req.packRoot, choices: saved ? Boolean(saved.choices) : true, personalRoles,
-    workerTransport: attempt.transport.transport, ...(saved ? { pinnedRoles: saved.roles } : {}),
-  });
-  for (const [role, route] of Object.entries(resolved.roles)) {
-    const policyRole = role === 'worker-claude' ? 'worker-default' : role;
-    const mismatch = !saved && Object.hasOwn(personalRoles ?? {}, policyRole) && modelMismatch(policyRole, route);
-    if (mismatch) throw new Error(mismatch);
-  }
-  if (saved) {
-    for (const [role, route] of Object.entries(saved.roles)) {
-      if (resolved.roles[role]?.fingerprint !== route?.fingerprint) throw new Error(`model route fingerprint mismatch: ${role}`);
-    }
-    return saved;
-  }
-  return resolved;
+function loadConfig(repo, base, { choices = true, personalRoles = {}, packRoot = OWN } = {}) {
+  const raw = readBaseConfig(repo, base);
+  const merged = choices ? overlayChoices(raw, readBaseConfig(repo, base, CHOICES_FILE, null)) : raw;
+  return { raw, ...layPersonalRoles({ raw, merged }, personalRoles, packRoot, { transport: null }) };
 }
-const withLiveProfile = req => ({ ...req, personalProfile: activeProfile() });
-const newAttempt = (repo, base, packRoot, role) => resolveWorkerPins(withLiveProfile({ worktree: repo, base, packRoot, role }));
+function resolveWorkerAttempt(repo, base, packRoot, role) {
+  const personalRoles = attemptPersonalRoles(role ?? 'worker-default', activeProfile()) ?? {};
+  const { raw, config, ...modelOptions } = loadConfig(repo, base, { personalRoles, packRoot });
+  const settings = { raw, merged: overlayChoices(raw, readBaseConfig(repo, base, CHOICES_FILE, null)) };
+  const attempt = selectWorkerAttempt(config, role, { ...modelOptions, packRoot });
+  const launched = workerLaunch(settings, attempt.role, activeProfile(), packRoot);
+  const policyRole = attempt.role === 'worker-claude' ? 'worker-default' : attempt.role;
+  const mismatch = Object.hasOwn(personalRoles, policyRole) && modelMismatch(policyRole, launched.route);
+  if (mismatch) throw new Error(mismatch);
+  return { workerTransport: attempt.transport.transport, role: attempt.role, route: launched.route, roles: { [attempt.role]: launched.route, ...resolveReviewRoles(config, packRoot) } };
+}
 
-test('MONO-822: an attempt keeps the profile it started with, whatever happens to the profile file', t => {
-  const root = scratch(t), own = pack(root, 'pack'), p = product(root), live = liveProfile(t, root);
-  const base = p.commit({ [CONFIG_FILE]: {} });
-  const plain = newAttempt(p.repo, base, own);
-  assert.equal(Object.hasOwn(plain, 'personalRoles'), false, 'no profile, no new field');
-  const a = { 'worker-default': { model: 'gpt-fixture-a' }, 'code-review': { model: REVIEWER }, qa: { effort: 'max' } };
-  const b = { 'worker-default': { model: 'claude-fixture-b' }, 'code-review': { model: 'claude-fixture-b' }, 'code-review-checker': { model: 'claude-fixture-b' } };
-  live({ a: { roles: { ...a, 'worker-complex': { effort: 'low' }, 'stage-idea': { engine: 'antigravity', model: 'gemini-fixture' } } } });
-  const started = newAttempt(p.repo, base, own);
-  assert.deepEqual(started.personalRoles, a, 'only the roles this attempt needs, whole');
-  assert.equal(started.roles['worker-default'].model, 'gpt-fixture-a');
-  assert.equal(started.roles['code-review'].model, REVIEWER);
-  assert.equal(started.configDigest, plain.configDigest, 'the digest stays the main settings file');
-  const later = { b: [{ active: 'b', profiles: { a: { roles: a }, b: { roles: b } } }, 'claude-fixture-b'], off: [{ active: null, profiles: { a: { roles: a } } }],
-    'edited under the same name': [{ active: 'a', profiles: { a: { roles: b } } }, 'claude-fixture-b'], deleted: [null], broken: ['{"active":'] };
-  for (const [name, [value, next]] of Object.entries(later)) {
-    live(value && typeof value === 'object' ? JSON.stringify(value) : value);
-    for (const pins of [started, plain]) {
-      assert.deepEqual(resolveWorkerPins({ worktree: p.repo, base, packRoot: own, modelRoutes: pins }), pins, name);
-    }
-    const fresh = newAttempt(p.repo, base, own);
-    if (next) assert.deepEqual([fresh.roles[fresh.workerTransport === 'claude-cli' ? 'worker-claude' : 'worker-default'].model, fresh.workerTransport], [next, 'claude-cli'], name);
-    else assert.deepEqual(fresh, plain, name);
-  }
+test('С3: an alias resolves to the pack model and manual pins stay pinned after the pack moves', t => {
+  const root = scratch(t), before = pack(root, 'pack-before');
+  const after = pack(root, 'pack-after', settings => {
+    settings.models.roles['worker-default'].gpt.model = 'gpt-fixture-next';
+    settings.models.roles['code-review'].gpt.model = 'gpt-fixture-review-next';
+  });
+  const config = { models: { roles: { 'worker-default': { model: 'gpt-latest' }, 'code-review': { model: 'gpt-latest' } } } };
+  assert.equal(resolveRole('worker-default', config, { packRoot: before }).model, packModel('worker-default', 'gpt'));
+  assert.equal(resolveRole('code-review', config, { packRoot: before }).model, packModel('code-review', 'gpt'));
+  assert.equal(resolveRole('worker-default', config, { packRoot: after }).model, 'gpt-fixture-next');
+  assert.equal(resolveRole('code-review', config, { packRoot: after }).model, 'gpt-fixture-review-next');
+  const pinnedGpt = 'gpt-fixture-pinned';
+  const named = { models: { roles: { 'worker-default': { model: pinnedGpt } } } };
+  assert.equal(resolveRole('worker-default', named, { packRoot: after }).model, pinnedGpt);
 });
 
-test('MONO-822: a profile that names the worker family outranks the product role, effort alone does not', t => {
-  const root = scratch(t), own = pack(root, 'pack'), p = product(root), live = liveProfile(t, root);
-  const base = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-claude': { model: 'claude-fixture-product' } } } } });
-  const worker = entry => { live({ a: { roles: { 'worker-default': entry } } }); const pins = newAttempt(p.repo, base, own);
-    live(null); return [pins.workerTransport, Object.values(pins.roles)[0].model, Object.values(pins.roles)[0].effort]; };
-  const gpt = defaults.models.roles['worker-default'].gpt;
-  assert.deepEqual(worker({ model: 'claude-fixture-own', effort: 'max' }), ['claude-cli', 'claude-fixture-own', 'max']);
-  assert.deepEqual(worker({ effort: 'low' }), ['codex-cli', gpt.model, 'low']);
-  assert.deepEqual(worker({ model: 'gpt-fixture-own' }).slice(0, 2), ['codex-cli', 'gpt-fixture-own']);
-  // A review role the round cannot run refuses the new task by name; it is not swapped for another model.
-  live({ a: { roles: { 'code-review': { engine: 'claude', model: 'gemini-fixture' } } } });
-  assert.throws(() => newAttempt(p.repo, base, own), /code-review: model gemini-fixture does not run on engine claude/);
-  // MONO-1222: the review roles run on Antigravity, Claude inside it included, and the attempt keeps that record.
-  for (const model of ['gemini-fixture', 'claude-fixture-own']) {
-    live({ a: { roles: { 'code-review': { engine: 'antigravity', model } } } });
-    const { engine, model: pinned } = newAttempt(p.repo, base, own).roles['code-review'];
-    assert.deepEqual([engine, pinned], ['antigravity', model]);
-  }
-  // An engine without a model is that family's standard model, not the product's legacy one.
-  assert.deepEqual(worker({ engine: 'claude' }).slice(0, 2), ['claude-cli', defaults.models.roles['worker-default'].claude.model]);
-  const onClaude = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { engine: 'claude', model: 'claude-fixture-product' } } } } });
-  live({ a: { roles: { 'worker-default': { effort: 'low' } } } });
-  const { model, effort } = newAttempt(p.repo, onClaude, own).roles['worker-claude'];
-  assert.deepEqual([model, effort], ['claude-fixture-product', 'low']);
-});
-
-test('MONO-822: the old role names follow the profile family, and the complex worker stays complex', t => {
-  const root = scratch(t), own = pack(root, 'pack'), p = product(root), live = liveProfile(t, root);
-  const onCodex = p.commit({ [CONFIG_FILE]: {} });
-  const onClaude = p.commit({ [CONFIG_FILE]: { models: { roles: { 'worker-default': { model: 'claude-latest' } } } } });
-  const started = (base, role) => { const pins = newAttempt(p.repo, base, own, role); return [pins.workerTransport, Object.keys(pins.roles)[0]]; };
-  live({ a: { roles: { 'worker-default': { model: 'claude-latest' }, 'worker-complex': { model: 'claude-latest' } } } });
-  assert.deepEqual(started(onCodex, 'worker-default'), ['claude-cli', 'worker-claude']);
-  assert.deepEqual(started(onCodex, 'worker-complex'), ['claude-cli', 'worker-complex']);
-  live({ a: { roles: { 'worker-default': { model: 'gpt-latest' } } } });
-  assert.deepEqual(started(onClaude, 'worker-claude'), ['codex-cli', 'worker-default']);
-  live(null);
-  assert.throws(() => newAttempt(p.repo, onClaude, own, 'worker-default'), /unsupported managed worker role/, 'without a profile the rule is the old one');
-});
-
-test('MONO-822: the attempt, the command answer and settings-show name one worker model', async t => {
+test('MONO-822: the worker route, the command answer and settings-show name one worker model', async t => {
   const root = scratch(t), p = product(root), live = liveProfile(t, root), file = path.join(p.repo, CONFIG_FILE);
   const onClaude = { models: { roles: { 'worker-default': { engine: 'claude', model: 'sonnet', effort: 'low' }, 'worker-complex': { engine: 'claude' } } } };
   const worker = entry => ({ 'worker-default': entry });
   const same = async (config, roles, expected, role = 'worker-default') => {
     const base = p.commit({ [CONFIG_FILE]: config, [CHOICES_FILE]: { orchestration: { transport: 'agy-cli' } } });
     live({ a: { roles } });
-    const pinned = Object.values(newAttempt(p.repo, base, OWN, role === 'worker-complex' ? role : undefined).roles)[0];
+    const pinned = resolveWorkerAttempt(p.repo, base, OWN, role === 'worker-complex' ? role : undefined).route;
     const { route, problem } = await launchView({ role, host: 'codex', file });
     const shown = settingsView({ file, profile: activeProfile() }).roles[role].codex;
     assert.equal(problem, null);
@@ -257,7 +136,7 @@ test('MONO-822: the attempt, the command answer and settings-show name one worke
   assert.equal(await family({ orchestration: { transport: 'codex-cli' }, models: { roles: worker({ effort: 'low' }) } }, 'low'), 'pack');
 });
 
-test('MONO-1484: legacy orchestration.transport is inert for visible worker routing and display while legacy pins still verify', async t => {
+test('MONO-1484: legacy orchestration.transport is inert for visible worker routing and display', async t => {
   const root = scratch(t), p = product(root), live = liveProfile(t, root), file = path.join(p.repo, CONFIG_FILE);
   const runCli = (script, ...args) => spawnSync(process.execPath, [path.join(OWN, 'scripts', script), ...args],
     { cwd: p.repo, env: { ...process.env, MONO_HOST: 'cli' }, encoding: 'utf8' });
@@ -266,11 +145,10 @@ test('MONO-1484: legacy orchestration.transport is inert for visible worker rout
     live(profileRoles ? { a: { roles: profileRoles } } : null);
     const out = {};
     for (const role of ['worker-default', 'worker-complex']) {
-      const pins = newAttempt(p.repo, base, OWN, role === 'worker-complex' ? role : undefined);
-      const key = role === 'worker-default' && pins.workerTransport === 'claude-cli' ? 'worker-claude' : role;
+      const att = resolveWorkerAttempt(p.repo, base, OWN, role === 'worker-complex' ? role : undefined);
       const lv = await launchView({ role, host: 'codex', file });
       out[role] = {
-        pin: { engine: pins.roles[key].engine, model: pins.roles[key].model, effort: pins.roles[key].effort },
+        pin: { engine: att.route.engine, model: att.route.model, effort: att.route.effort },
         launch: { engine: lv.route?.engine, model: lv.route?.model, effort: lv.route?.effort, problem: lv.problem },
         settings: settingsView({ file, profile: activeProfile() }).roles[role].codex,
       };
@@ -315,31 +193,20 @@ test('MONO-1224: Workbench opens QA and a scout on GPT', async t => {
 test('MONO-822: a profile model of another family stops the new attempt by role, as the command says', async t => {
   const root = scratch(t), p = product(root), live = liveProfile(t, root), file = path.join(p.repo, CONFIG_FILE);
   const base = p.commit({ [CONFIG_FILE]: {} });
-  live(null);
-  const started = newAttempt(p.repo, base, OWN);
   live({ a: { roles: { 'worker-default': { engine: 'codex', model: 'sonnet' } } } });
   const { problem } = await launchView({ role: 'worker-default', host: 'codex', file });
   assert.match(problem, /^worker-default \(sonnet\): модель другой семьи/);
-  assert.throws(() => newAttempt(p.repo, base, OWN), { message: problem });
+  assert.throws(() => resolveWorkerAttempt(p.repo, base, OWN), { message: problem });
   assert.equal(settingsView({ file, profile: activeProfile() }).roles['worker-default'].codex.error, problem);
-  assert.deepEqual(resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, modelRoutes: started }), started);
 });
 
-test('U5: Claude Code refusing a known name at first run keeps its model failure diagnosis', t => {
-  const root = scratch(t);
+test('U5: Claude Code refusing a known name at first run keeps its model failure diagnosis', () => {
   const result = { type: 'result', subtype: 'success', is_error: true, api_error_status: null, result: 'There is a problem' };
   // The provider has no such model: the result's own status or error type names it.
   assert.equal(streamFailureCause(JSON.stringify({ ...result, api_error_status: 404 })), MODEL_CAUSE);
   assert.equal(streamFailureCause(JSON.stringify({ ...result, error: { type: 'not_found_error' } })), MODEL_CAUSE);
   // Claude Code's own stderr line (captured live 02.12.2026 with an unknown --model).
   assert.equal(stderrInfraCause('[claude-code:unrecognized_model] {"model":"claude-fixture-unknown","query_source":"sdk"}'), MODEL_CAUSE);
-  // A worker log ending on an error result with that stderr line beside it.
-  const logs = path.join(root, 'logs'); fs.mkdirSync(logs);
-  const log = path.join(logs, 'MONO-1-mono-deliver-a1.jsonl');
-  fs.writeFileSync(log, JSON.stringify({ type: 'system', subtype: 'init' }) + '\n' + JSON.stringify(result) + '\n');
-  assert.equal(workerDeathCause(log), 'other', 'without the stderr line the cause stays with the work');
-  fs.writeFileSync(log.replace(/\.jsonl$/, '.stderr.log'), '[claude-code:unrecognized_model] {"model":"claude-fixture-unknown","query_source":"sdk"}\n');
-  assert.equal(workerDeathCause(log), MODEL_CAUSE);
 });
 
 test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and settings-show (text and --json)', async t => {
@@ -352,9 +219,9 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
   const realLaunch = (base, role) => {
     try {
       if (whole(role)) {
-        const pins = newAttempt(p.repo, base, OWN, role === 'worker-complex' ? role : undefined);
-        const key = role === 'worker-default' && pins.workerTransport === 'claude-cli' ? 'worker-claude' : role;
-        return { ok: true, route: pins.roles[key] };
+        const att = resolveWorkerAttempt(p.repo, base, OWN, role === 'worker-complex' ? role : undefined);
+        const key = role === 'worker-default' && att.workerTransport === 'claude-cli' ? 'worker-claude' : role;
+        return { ok: true, route: att.roles[key] };
       }
       return { ok: true, route: agentRoute({ role, host, file }) };
     } catch (error) { return { ok: false, error: error.message }; }
@@ -362,7 +229,7 @@ test('MONO-1341: all 14 roles agree across real launch, model-profiles show, and
   const realReviewLaunch = (base, role) => {
     try {
       const personalRoles = attemptPersonalRoles(role, activeProfile()) ?? {};
-      const { config } = attemptModelConfig(p.repo, base, { personalRoles, packRoot: OWN });
+      const { config } = loadConfig(p.repo, base, { personalRoles, packRoot: OWN });
       const route = resolveReviewRoles(config, OWN)[role];
       const mismatch = Object.hasOwn(personalRoles, role) && modelMismatch(role, route);
       if (mismatch) throw new Error(mismatch);
@@ -492,137 +359,15 @@ test('MONO-1467 p1: fused Antigravity model effort applies across worker, scout,
     assert.equal(resolveWorkerRole('worker-default', explicitCfg, 'agy-cli', { packRoot: OWN }).effort, 'high');
     assert.equal(agentRoute({ role: 'scout', host: 'codex', file }).effort, 'high');
     assert.equal(resolveReviewRoles(explicitCfg, OWN)['code-review'].effort, 'high');
-
-    // Started attempts (pins) preserve their model & effort:
-    const newPins = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: OWN, workerTransport: 'agy-cli' });
-    assert.equal(newPins.roles['worker-default'].effort, 'low');
-    assert.equal(newPins.roles['code-review'].effort, 'low');
-
-    // Full historical pin set recorded by the base version (all Antigravity roles at effort='high') stays valid,
-    // while mixed old/new efforts are rejected.
-    const legacyRoute = route => {
-      const bare = { ...route, effort: 'high' };
-      delete bare.fingerprint;
-      return { ...bare, fingerprint: digest({ route: bare, configDigest: newPins.configDigest }) };
-    };
-    const historicalAll = {
-      ...newPins,
-      roles: Object.fromEntries(Object.entries(newPins.roles).map(([name, route]) => [name, legacyRoute(route)])),
-    };
-    assert.deepEqual(
-      resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, role: 'worker-default', modelRoutes: historicalAll }),
-      historicalAll,
-    );
-    const mixedWorkerHigh = {
-      ...newPins,
-      roles: { ...newPins.roles, 'worker-default': legacyRoute(newPins.roles['worker-default']) },
-    };
-    const mixedReviewHigh = {
-      ...newPins,
-      roles: {
-        ...newPins.roles,
-        'code-review': legacyRoute(newPins.roles['code-review']),
-        'code-review-checker': legacyRoute(newPins.roles['code-review-checker']),
-      },
-    };
-    for (const mixed of [mixedWorkerHigh, mixedReviewHigh]) {
-      assert.throws(
-        () => resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, role: 'worker-default', modelRoutes: mixed }),
-        /fingerprint mismatch/,
-      );
-    }
   }
 });
 
-test('MONO-1467 r1: historical pins and fable-custom-low', async t => {
+test('MONO-1467 r1: fable-custom-low works consistently across all roles on Antigravity and Codex', async t => {
   const root = scratch(t), p = product(root), file = path.join(p.repo, CONFIG_FILE);
   const prevHost = process.env.MONO_HOST;
   process.env.MONO_HOST = 'cli';
   t.after(() => { if (prevHost === undefined) delete process.env.MONO_HOST; else process.env.MONO_HOST = prevHost; });
   liveProfile(t, root)(null);
-
-  const pinRoute = (route, configDigest) => ({ ...route, fingerprint: digest({ route, configDigest }) });
-  const google = { id: 'google', endpoint: null };
-  const openai = { id: 'openai', endpoint: null };
-  const anthropic = { id: 'anthropic', endpoint: null };
-
-  await t.test('defect 2: full 3-role base pin set passes resolveModelRoutes', () => {
-    const agy3Cfg = {
-      models: {
-        roles: {
-          'worker-default': { engine: 'antigravity', model: 'gemini-4-neon-low' },
-          'code-review': { engine: 'antigravity', model: 'gemini-4-neon-low' },
-          'code-review-checker': { engine: 'antigravity', model: 'gemini-4-neon-low' },
-        },
-      },
-    };
-    const agy3Base = p.commit({ [CONFIG_FILE]: agy3Cfg });
-    const agy3Digest = digest(agy3Cfg);
-    const agy3High = pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'high', provider: google, credentialEnv: null }, agy3Digest);
-    const base3Pins = {
-      base: agy3Base, configDigest: agy3Digest, choices: true, workerTransport: 'agy-cli',
-      roles: { 'worker-default': agy3High, 'code-review': agy3High, 'code-review-checker': agy3High },
-    };
-    assert.deepEqual(
-      resolveModelRoutes(p.repo, agy3Base, 'worker-default', { packRoot: OWN, workerTransport: 'agy-cli', pinnedRoles: base3Pins.roles }),
-      base3Pins,
-    );
-  });
-
-  await t.test('defect 1: historical Antigravity short-Claude reviewer pins pass resolveWorkerPins', () => {
-    for (const [revRole, shortModel] of [['code-review', 'opus'], ['code-review-checker', 'fable']]) {
-      const cfg = { models: { roles: { [revRole]: { engine: 'antigravity', model: shortModel } } } };
-      const base = p.commit({ [CONFIG_FILE]: cfg });
-      const cfgDigest = digest(cfg);
-      const oldPins = {
-        base, configDigest: cfgDigest, choices: true, workerTransport: 'codex-cli',
-        roles: {
-          'worker-default': pinRoute({ engine: 'codex', model: 'gpt-latest', effort: 'high', provider: openai, credentialEnv: null }, cfgDigest),
-          'code-review': pinRoute(revRole === 'code-review'
-            ? { engine: 'antigravity', model: shortModel, effort: 'high', provider: google, credentialEnv: null }
-            : { engine: 'claude', model: 'opus', effort: 'high', provider: anthropic, credentialEnv: null }, cfgDigest),
-          'code-review-checker': pinRoute(revRole === 'code-review-checker'
-            ? { engine: 'antigravity', model: shortModel, effort: 'high', provider: google, credentialEnv: null }
-            : { engine: 'codex', model: 'gpt-latest', effort: 'high', provider: openai, credentialEnv: null }, cfgDigest),
-        },
-      };
-      assert.throws(() => resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN }), new RegExp(`${revRole} \\(${shortModel}\\): модель другой семьи, выбран Antigravity`));
-      assert.deepEqual(
-        resolveWorkerPins({ worktree: p.repo, base, packRoot: OWN, role: 'worker-default', modelRoutes: oldPins }),
-        oldPins,
-        `${revRole}=${shortModel}: resolveWorkerPins`,
-      );
-    }
-  });
-
-  await t.test('r2 defect 3: mixed short-Claude reviewer and new fused worker effort is rejected', () => {
-    const mixCfg = {
-      models: {
-        roles: {
-          'worker-default': { engine: 'antigravity', model: 'gemini-4-neon-low' },
-          'code-review': { engine: 'antigravity', model: 'opus' },
-        },
-      },
-    };
-    const mixBase = p.commit({ [CONFIG_FILE]: mixCfg });
-    const mixDigest = digest(mixCfg);
-    const workerLow = pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'low', provider: google, credentialEnv: null }, mixDigest);
-    const workerHigh = pinRoute({ engine: 'antigravity', model: 'gemini-4-neon-low', effort: 'high', provider: google, credentialEnv: null }, mixDigest);
-    const reviewOpus = pinRoute({ engine: 'antigravity', model: 'opus', effort: 'high', provider: google, credentialEnv: null }, mixDigest);
-    const checkerDefault = pinRoute({ engine: 'codex', model: 'gpt-latest', effort: 'high', provider: openai, credentialEnv: null }, mixDigest);
-    const impossible = {
-      base: mixBase, configDigest: mixDigest, choices: true, workerTransport: 'agy-cli',
-      roles: { 'worker-default': workerLow, 'code-review': reviewOpus, 'code-review-checker': checkerDefault },
-    };
-    assert.throws(() => resolveWorkerPins({ worktree: p.repo, base: mixBase, packRoot: OWN, role: 'worker-default', modelRoutes: impossible }), /модель другой семьи|fingerprint mismatch/);
-    assert.throws(() => resolveModelRoutes(p.repo, mixBase, 'worker-default', { packRoot: OWN, workerTransport: 'agy-cli', pinnedRoles: impossible.roles }), /модель другой семьи|fingerprint mismatch/);
-
-    const authenticOld = { ...impossible, roles: { ...impossible.roles, 'worker-default': workerHigh } };
-    assert.deepEqual(
-      resolveWorkerPins({ worktree: p.repo, base: mixBase, packRoot: OWN, role: 'worker-default', modelRoutes: authenticOld }),
-      authenticOld,
-    );
-  });
 
   // Defect 4: fable-custom-low is accepted consistently across all roles (Antigravity and Codex); exact fable and opus/sonnet/haiku prefixes still reject.
   await t.test('defect 4: fable-custom-low works consistently across all roles on Antigravity and Codex', () => {
@@ -680,7 +425,7 @@ test('MONO-1467 p2: short Claude names on Antigravity are rejected identically a
     const workerBase = p.commit({ [CONFIG_FILE]: workerCfg });
     assert.throws(() => resolveWorkerRole('worker-default', workerCfg, 'agy-cli', { packRoot: OWN }), { message: expected('worker-default') });
     assert.throws(() => resolveWorkerRole('worker-complex', workerCfg, 'agy-cli', { packRoot: OWN }), { message: expected('worker-complex') });
-    assert.throws(() => resolveWorkerPins({ worktree: p.repo, base: workerBase, packRoot: OWN }), { message: expected('worker-default') });
+    assert.throws(() => resolveWorkerAttempt(p.repo, workerBase, OWN), { message: expected('worker-default') });
     assert.equal(settingsView({ file, packRoot: OWN }).roles['worker-default'].codex.error, expected('worker-default'));
 
     const reviewCfg = { models: { roles: { 'code-review': { engine: 'antigravity', model: shortName } } } };

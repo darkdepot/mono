@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { verificationEnvironment } from './runtime.mjs';
-import { cleanQaWorkspace, ensureQaWorkspace, recordQaWorkspace, workspaceRecordFile } from './qa-workspace.mjs';
+import { cleanQaWorkspace, ensureQaWorkspace, QA_KEEP_MS, recordQaWorkspace, sweepExpiredQaWorkspaces, workspaceRecordFile } from './qa-workspace.mjs';
 
 const QA_CLI = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
 const BG_ENV = { ...verificationEnvironment(process.env), MONO_HOST: 'cli', MONO_HOUSEKEEP_BACKGROUND: '1' };
@@ -207,4 +207,47 @@ test('tampered workspace records delete nothing', t => {
   }
   for (const file of [f.dir, path.join(victim, 'keep.txt'), path.join(other, 'keep.txt'), ws, link]) assert.equal(fs.existsSync(file), true, file);
   assert.equal(cleanQaWorkspace({ root: f.root, issue: f.issue, head: f.head, scope: 'task', launchId: f.launchId }).action, 'remove');
+});
+
+test('MONO-1528: QA workspaces older than 7 days are swept automatically while fresh and busy ones stay', async t => {
+  const f = makeFixture(t);
+  const oldId = randomUUID(), busyId = randomUUID(), freshId = randomUUID();
+  const agePastWeek = (target, rec) => {
+    const past = new Date(Date.now() - QA_KEEP_MS - 3600_000);
+    fs.utimesSync(target, past, past);
+    fs.utimesSync(rec, past, past);
+  };
+
+  const oldWs = ensureQaWorkspace({ root: f.root, issue: 'OLD-1', head: f.head, scope: 'task', launchId: oldId });
+  const oldRec = workspaceRecordFile(f.root, 'OLD-1', f.head, oldId);
+  agePastWeek(oldWs, oldRec);
+
+  const busyWs = ensureQaWorkspace({ root: f.root, issue: 'BUSY-1', head: f.head, scope: 'task', launchId: busyId });
+  const busyRec = workspaceRecordFile(f.root, 'BUSY-1', f.head, busyId);
+  agePastWeek(busyWs, busyRec);
+
+  const freshWs = ensureQaWorkspace({ root: f.root, issue: 'NEW-1', head: f.head, scope: 'task', launchId: freshId });
+  const freshRec = workspaceRecordFile(f.root, 'NEW-1', f.head, freshId);
+
+  const holder = spawn(process.execPath, ['-e', "console.log('ready'); setInterval(() => {}, 1000);"], { cwd: busyWs, stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => { try { holder.kill('SIGKILL'); } catch {} });
+  await new Promise((resolve, reject) => { holder.once('error', reject); holder.stdout.once('data', resolve); });
+
+  // Creating a new QA copy triggers automatic sweep of expired workspaces.
+  const created = f.copy();
+  assert.equal(created.status, 0, created.stderr);
+  assert.equal(fs.existsSync(oldWs), false, 'workspace older than 7 days must be removed');
+  assert.equal(fs.existsSync(oldRec), false, 'expired workspace record must be removed');
+  assert.equal(fs.existsSync(freshWs), true, 'fresh workspace must stay');
+  assert.equal(fs.existsSync(freshRec), true, 'fresh workspace record must stay');
+  assert.equal(fs.existsSync(busyWs), true, 'busy expired workspace must stay');
+  assert.equal(fs.existsSync(busyRec), true, 'busy expired workspace record must stay');
+
+  // Once the live process stops, a sweep removes the previously busy expired workspace.
+  const stopped = once(holder, 'close'); holder.kill('SIGKILL'); await stopped;
+  const rows = sweepExpiredQaWorkspaces({ root: f.root });
+  assert.equal(rows.some(r => r.path === busyWs && r.action === 'remove'), true);
+  assert.equal(fs.existsSync(busyWs), false);
+  assert.equal(fs.existsSync(busyRec), false);
+  assert.equal(fs.existsSync(freshWs), true);
 });
