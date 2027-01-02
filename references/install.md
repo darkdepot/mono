@@ -9,14 +9,15 @@ curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -
 ```
 
 - **With Antigravity:** append `--antigravity` (`curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install --antigravity`).
-- **Specific version:** append the version number (`curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install <VERSION>`), or run `bin/mono install <VERSION>` from an installed release or repository checkout.
-- **Rollback (offline, from saved releases under `~/.mono/releases/`):** `bin/mono rollback` (previous version) or `bin/mono rollback --version 0.114.0`.
-- **Legacy compatibility shim (`scripts/pack-update.mjs`):** `node "$TAG_COPY/scripts/pack-update.mjs" enqueue ...` delegates directly to `bin/mono install` and prints the final JSON result; `status` reads `~/.mono/releases/current.json`, installed places, and `~/.mono/releases/.machines-status.json`.
+- **Specific version:** append the version number (`curl -fsSL https://raw.githubusercontent.com/darkdepot/mono/main/bin/mono | sh -s -- install <VERSION>`), or run `bin/mono install <VERSION>` from a checkout of the new tag (running `bin/mono install` from an installed release works starting with `0.116.0`; `0.115.0` and older do not have `install`).
+- **Rollback (from saved releases under `~/.mono/releases/`, without re-downloading the Mono archive):** `bin/mono rollback` (previous version) or `bin/mono rollback --version 0.115.0` (Claude Code refreshes its plugin catalog during rollback, and other machines need `ssh`, so network access may still be required).
+- **Legacy compatibility shim (`scripts/pack-update.mjs` from a `0.116.0` checkout):** `node "$TAG_COPY/scripts/pack-update.mjs" enqueue ...` delegates directly to `bin/mono install` and prints the final JSON result; `status` reads `~/.mono/releases/current.json`, installed places, and `~/.mono/releases/.machines-status.json`.
 
 ## System Requirements (macOS)
 
-Mono installs, updates, and runs on macOS using built-in OS tools and Node.js
-22.13+ — **full Xcode and Apple Command Line Tools are not required**. A working
+Mono installs and updates on macOS using built-in OS tools without Node.js;
+Node.js 22.13+ is still needed to run the remaining JavaScript scripts. **Full
+Xcode and Apple Command Line Tools are not required.** A working
 `git` from any installation must be on `PATH`; if `/usr/bin/git` is only an unbacked
 Apple shim and no other `git` is available, Mono exits with a clear single-line
 message without opening Apple's developer-tools install dialog. Xcode is needed
@@ -153,6 +154,7 @@ places, and `~/.mono/releases/.machines-status.json` directly and reports
 
 ### In-session reload and compaction hint
 
+<<<<<<< HEAD
 In Claude, an open orchestrator chat checks `pack-releases.mjs current` after a
 pack release/update or at new session start (not on every turn) and, when
 `current.version` differs from `<pack-root>/VERSION`, reads
@@ -161,6 +163,15 @@ pack release/update or at new session start (not on every turn) and, when
 version checks, and continues without re-invoking the skill (live workers stay
 on their bound version); in Codex and Antigravity in-session reload is
 unverified, so running sessions keep old rules until restarted.
+=======
+Legacy `scripts/pack-install.mjs` admission (normal `0.116.0` updates use
+`bin/mono install`, which verifies `SHA256SUMS.txt` and the release manifest
+directly without a tag checkout or `--check-admission`).
+
+`--check-admission` remains available as an optional read-only dry-run; normal
+background updates verify release identity and integrity once directly inside
+the single locked run without a separate preliminary pass:
+>>>>>>> origin/main
 
 After a compaction the orchestrator always rereads that file in full. In Claude
 the plugin's `SessionStart` hook (`compact`, `bin/mono compact-hint` with
@@ -180,6 +191,7 @@ that runs the release, in `~/.mono/machines.json`. Without this file the step
 does not exist:
 
 ```json
+<<<<<<< HEAD
 [{ "ssh": "HOST", "args": ["--profile", "/absolute/path/on/that/machine"], "path": "/extra/bin" }]
 ```
 
@@ -198,6 +210,34 @@ or `bin/mono rollback --version <VERSION>` to bring all machines to the same
 version. The remote summary is saved in `~/.mono/releases/.machines-status.json`
 and cleared before the next dispatch so `pack-update.mjs status` never reports a
 stale success.
+=======
+[{ "ssh": "HOST", "args": ["--profile", "/absolute/path/to/extra/claude-profile"], "path": "/extra/bin" }]
+```
+
+`ssh` is a host that opens without a password prompt. Optional `args` are extra
+`bin/mono install` / `rollback` options for that machine (such as `--profile` or
+`--codex-home`); legacy `--root`, `--config`, and `--watcher-config` entries are
+skipped automatically. Do not keep `--antigravity` in `machines.json`: an
+already installed Antigravity plugin is detected and updated automatically, while
+remote `bin/mono rollback` rejects `--antigravity` (for a first-time Antigravity
+install, pass `--antigravity` once and remove it before rolling back). Optional
+`path` is prepended to `PATH` there when a login shell does not find `claude`,
+`codex`, `git`, or `curl`.
+
+`bin/mono install` and `bin/mono rollback` (as well as the `pack-update.mjs
+enqueue` transition shim) send the current `bin/mono` launcher over `ssh` to all
+listed machines in parallel without requiring Node.js or a repository checkout
+on the remote host, and wait up to 15 minutes per machine. An unreachable
+machine does not affect the others: the command exits with 1 and names it in
+`machines`. For `install`, repeat the same command to retry; for `rollback`,
+retry with the explicit target version (`bin/mono rollback --version 0.115.0`),
+because repeating bare `bin/mono rollback` without a version switches the local
+machine forward again. Set `MONO_UPDATE_THIS_MACHINE_ONLY=1` to update only the
+local machine. `pack-update.mjs status` reads
+`~/.mono/releases/.machines-status.json` from the last run and sets
+`installedEverywhere: true` only when every listed machine confirmed the active
+version.
+>>>>>>> origin/main
 
 ### Mono in Linear Workbench
 
