@@ -18,12 +18,7 @@ priv fn scenario_expectation(unit: str, scenario: str, host: str) -> std.json.Va
     jobj([("id", mono_settings.jstr("$unit:$scenario:$host")), ("source", mono_settings.jstr("scenario")), ("expectation", mono_settings.jstr("$scenario / $host / $unit: conversation, word replies and fresh monotest records")), ("unit", mono_settings.jstr(unit)), ("scenario", mono_settings.jstr(scenario)), ("host", mono_settings.jstr(host))])
 }
 
-pub fn write_exclusive_json(path: str, value: std.json.Value) needs { std.sys.Fs } fails { mono_kit.CmdError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, mono_kit.MODE_FILE_PUBLIC) catch { e => fail mono_kit.io_err(e) }
-    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(mono_kit.format_json_pretty(value)))
-    std.sys.Fs.close_quiet(move fd)
-    if wrote is .Err(e) { fail mono_kit.io_err(e) }
-}
+pub fn write_exclusive_json(path: str, value: std.json.Value) needs { std.sys.Fs } fails { mono_kit.CmdError } { write_exclusive_text(path, mono_kit.format_json_pretty(value))? }
 
 pub fn select_scenarios(req: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { mono_kit.CmdError } {
     let _ = req_obj(req, "request")?

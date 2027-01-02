@@ -3,7 +3,7 @@ namespace mono_skills
 priv const KINDS: [str; 9] = ["main", "correction", "refuse", "empty", "discuss", "question", "continuation", "unclear", "defer"]
 priv const UCA_ASCII: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz"
 
-pub struct ScenarioEntry { pub key: str, pub id: str, pub stage: str, pub kind: str, pub file: str, pub has_seed: bool, pub chain: Vec<str> }
+pub struct ScenarioEntry { pub key: str, pub id: str, pub stage: str, pub kind: str, pub file: str, pub has_seed: bool, pub chain: Vec<str>, pub raw: std.json.Value }
 pub struct StageEntry { pub id: str, pub main: str, pub files: Vec<str>, pub neighbors: Vec<str>, pub chain: Vec<str>, pub scenarios: Vec<str>, pub chain_seed: Option<str> }
 pub struct Catalog {
     pub index_file: str, pub root: str, pub index: std.json.Value, pub stage_order: Vec<str>,
@@ -24,7 +24,7 @@ priv fn uca_pri(c: u32) -> u32 {
     1000u32 + c
 }
 // Matches JS String.prototype.localeCompare default UCA collation on catalog paths.
-priv fn cmp_locale(a: str, b: str) -> std.Ordering {
+pub fn cmp_locale(a: str, b: str) -> std.Ordering {
     let (ac, bc): (Vec<u32>, Vec<u32>) = ([], [])
     for ch in a.chars() { let c: u32 = ch; ac.push(c) }
     for ch in b.chars() { let c: u32 = ch; bc.push(c) }
@@ -129,7 +129,7 @@ pub fn load_catalog(index_path: str) -> Catalog needs { std.sys.Fs } fails { mon
                 if jlist(replies).any(|rep| mono_kit.json_str(rep, "stage") != .Some(sid.clone())) { fail cat_fail("invalid $host text flow $key") }
             }
             scenario_order.push(key.clone())
-            scenarios.insert(key.clone(), ScenarioEntry { key, id: sc_id, stage: sid.clone(), kind, file, has_seed, chain: move sc_chain })
+            scenarios.insert(key.clone(), ScenarioEntry { key, id: sc_id, stage: sid.clone(), kind, file, has_seed, chain: move sc_chain, raw: sc })
         }
         let main_id = mono_kit.json_str(st, "main") ?? ""
         let main_ok = match scenarios.lookup("$sid/$main_id") { .Some(ms) => ms.kind == "main", .None => false }

@@ -61,7 +61,7 @@ ffmpeg -ss <секунда> -i <файл.mp4> -frames:v 1 <evidence>/frame.png
 
 - **`qa.beforeMerge`** (boolean, по умолчанию `true`): до слияния в `deploy.mjs merge` QA обязателен только для задач с риском `risky` (передаётся `qa: { verdict: "passed", head, report }`). Задачи `tiny`/`standard`/`deep` и выпуск пака проверяются в составе выпуска; `false` выключает ворота до слияния одной строкой (`{"qa": {"beforeMerge": false}}`).
 - **`qa.enabled`** (boolean): согласие владельца на QA в новом продукте; управляется через `scripts/qa-setup.mjs` (`status`, `ask`, `answer`, `write`, `fail`).
-- **`qa.earlyStart`** (по умолчанию `true`): запуск QA параллельно ревью. **`qa.screenCheck`** (по умолчанию `true`): ранняя сверка экранов до ревью (конфликтует с `hostVerification: true`). **`qa.seats`** (целое ≥ 1, только `mobile`): число мест симулятора. **`qa.skills`**: настройки проверки скиллов (`skills-select.mjs`).
+- **`qa.earlyStart`** (по умолчанию `true`): запуск QA параллельно ревью. **`qa.screenCheck`** (по умолчанию `true`): ранняя сверка экранов до ревью (конфликтует с `hostVerification: true`). **`qa.seats`** (целое ≥ 1, только `mobile`): число мест симулятора. **`qa.skills`**: настройки проверки скиллов (`bin/mono skills select`).
 
 ## terminal: Mono
 

@@ -76,6 +76,47 @@ priv fn at_step(v: std.json.Value, key: std.json.Value) -> std.json.Value fails 
     guarded(res)?
 }
 priv fn at_keys(v: std.json.Value, keys: Vec<str>) -> std.json.Value fails { mono_kit.CmdError } { let cur = v.clone(); for k in keys { cur = at_step(cur, mono_settings.jstr(k))? }; cur }
+priv fn at_val_keys(v: std.json.Value, keys: Vec<std.json.Value>) -> std.json.Value fails { mono_kit.CmdError } { let cur = v.clone(); for k in keys { cur = at_step(cur, k)? }; cur }
+
+priv fn pop_outline(mut stack: Vec<(i64, Vec<(str, std.json.Value)>, str)>) {
+    let n = stack.len(); if n < 2u64 { return }
+    let done = stack.pop() ?? (0i64, [], "")
+    let (p0, p1, p2) = (stack[n - 2u64].0, stack[n - 2u64].1.clone(), stack[n - 2u64].2.clone())
+    p1.push((done.2.clone(), jobj(done.1))); stack[n - 2u64] = (p0, move p1, move p2)
+}
+
+priv fn build_outline(text: str) -> Option<std.json.Value> {
+    let re = mono_kit.compile_re("^( *)([A-Za-z0-9_-]+):(?: (.*))?$") catch { mono_kit.CmdError { .. } => return .None }
+    let stack: Vec<(i64, Vec<(str, std.json.Value)>, str)> = [(-1i64, [], "")]
+    for line in text.split("\n") {
+        let .Some(caps) = re.captures(line) else { return .None }
+        let (indent, key, val_opt) = ((caps.text(line, 1u64) ?? "").len().to_i64(), caps.text(line, 2u64) ?? "", caps.text(line, 3u64))
+        if key.is_empty() { return .None }
+        while stack.len() > 1u64 && stack[stack.len() - 1u64].0 >= indent { pop_outline(mut stack) }
+        let ti = stack.len() - 1u64; if stack[ti].1.any(|p| p.0 == key) { return .None }
+        match val_opt { .Some(vs) => { let ps = stack[ti].1.clone(); ps.push((key, mono_settings.jstr(vs))); stack[ti] = (stack[ti].0, move ps, stack[ti].2.clone()) }, .None => stack.push((indent, [], move key)) }
+    }
+    while stack.len() > 1u64 { pop_outline(mut stack) }
+    .Some(jobj(stack[0u64].1.clone()))
+}
+
+priv fn named_values(value: std.json.Value, path: Vec<str>, field: str) -> Vec<Option<std.json.Value>> {
+    if value.as_str() is .Some(s) {
+        if (try std.json.Value.parse(s)) is .Ok(p) { return named_values(p, path, field) }
+        let hdr = mono_kit.compile_re("^Script completed(\\nWall time [0-9.]+ seconds\\nOutput:\\n?)?$") catch { mono_kit.CmdError { .. } => return [.None] }
+        if !mono_settings.str_in(field, ["text", "content", "output"]) || regex.is_match(hdr, s) { return [] }
+        let names = match build_outline(s) { .Some(o) => named_values(o, path, ""), .None => [] }
+        return if names.is_empty() { [.None] } else { names }
+    }
+    if !value.is_object() && !value.is_array() { return [] }
+    let (parent, leaf): (str, Option<str>) = if path.len() > 1u64 { (path[path.len() - 2u64].clone(), .Some(path[path.len() - 1u64].clone())) } else if !path.is_empty() { (path[0u64].clone(), .None) } else { ("", .None) }
+    let (out, entries): (Vec<Option<std.json.Value>>, Vec<(str, std.json.Value, str)>) = ([], if value.is_array() { let es: Vec<(str, std.json.Value, str)> = []; for i in 0u64..value.len() { es.push(("$i", mono_settings.list_at(value, i) ?? std.json.Value.Null, field.clone())) }; es } else { mono_settings.obj_entries(value).map(|p| (p.0.clone(), p.1.clone(), p.0.clone())) })
+    for (k, item, next_f) in entries {
+        if k == parent { out.push(match leaf { .Some(lf) => mono_settings.obj_get(item, lf), .None => .Some(item.clone()) }) }
+        for x in named_values(item, path, next_f) { out.push(x.clone()) }
+    }
+    out
+}
 
 priv fn unwrap_value(value: std.json.Value) -> std.json.Value fails { mono_kit.CmdError } {
     let _ = guarded(value)?
@@ -100,7 +141,7 @@ priv fn claude_block(event: std.json.Value, btype: str, id: str) -> std.json.Val
 }
 priv fn ok_proof(val: std.json.Value, role: Option<str> = .None, phase: Option<str> = .None, mid: Option<str> = .None) -> ProofResult { ProofResult { status: "confirmed", value: val.clone(), role: role.clone(), phase: phase.clone(), message_id: mid.clone() } }
 
-priv fn native_proof_inner(host: str, kind: str, call: std.json.Value, result: std.json.Value, call_id: str) -> ProofResult fails { mono_kit.CmdError } {
+priv fn native_proof_inner(host: str, kind: str, call: std.json.Value, result: std.json.Value, call_id: str, proof: std.json.Value) -> ProofResult fails { mono_kit.CmdError } {
     if host != "claude" && host != "codex" { fail missing_ev("missing native proof") }
     let _ = guarded(call)?; let _ = guarded(result)?
     if kind == "text-message" {
@@ -131,21 +172,23 @@ priv fn native_proof_inner(host: str, kind: str, call: std.json.Value, result: s
         if !ok { fail missing_ev("missing native proof") }
         return ok_proof(std.json.Value.Null)
     }
-    if kind != "record" { fail missing_ev("missing native proof") }
-    if host == "codex" && mono_kit.json_str(call, "type") == .Some("event_msg") {
+    if kind != "record" && kind != "workspace" { fail missing_ev("missing native proof") }
+    if host == "codex" && kind == "record" && mono_kit.json_str(call, "type") == .Some("event_msg") {
         let item = at_keys(call, ["payload", "item"])?
-        if mono_settings.path_str(call, "payload.type") != .Some("item_completed") || mono_kit.json_str(item, "type") != .Some("McpToolCall") || mono_kit.json_str(item, "status") != .Some("completed") || mono_kit.json_str(item, "id") != .Some(call_id.clone()) || mono_kit.json_str(item, "server").is_none() || mono_kit.json_str(item, "tool").is_none() || !(mono_settings.obj_get(item, "arguments") ?? std.json.Value.Null).is_object() || (try mono_kit.canonical_json(call)).ok() != (try mono_kit.canonical_json(result)).ok() { fail missing_ev("missing native proof") }
+        if mono_settings.path_str(call, "payload.type") != .Some("item_completed") || mono_kit.json_str(item, "type") != .Some("McpToolCall") || mono_kit.json_str(item, "status") != .Some("completed") || mono_kit.json_str(item, "id") != .Some(call_id.clone()) || mono_kit.json_str(item, "server").is_none() || mono_kit.json_str(item, "tool").is_none() || !(mono_settings.obj_get(item, "arguments") ?? std.json.Value.Null).is_object() || !json_deep_eq(call, result) { fail missing_ev("missing native proof") }
         let val = unwrap_value(at_keys(item, ["result"])?)?
         if !val.is_object() && !val.is_array() { fail missing_ev("missing native proof") }
         return ok_proof(val)
     }
-    let val = std.json.Value.Null
+    let (val, answer) = (std.json.Value.Null, std.json.Value.Null)
     if host == "codex" {
         let (c, r) = (native_env(call)?, native_env(result)?)
+        let cname = native_tool_name(c)
         let out_ty = match mono_kit.json_str(c, "type") { .Some("function_call") => "function_call_output", .Some("custom_tool_call") => "custom_tool_call_output", _ => "" }
         let cid = mono_kit.json_str(c, "call_id") ?? ""
         if out_ty.is_empty() || cid.is_empty() || mono_kit.json_str(r, "type") != .Some(out_ty) || mono_kit.json_str(r, "call_id") != .Some(cid) { fail missing_ev("missing native proof") }
         let output = at_keys(r, ["output"])?
+        answer = output.clone()
         if output.is_array() && output.len() > 1u64 {
             let _ = guarded(output)?
             let found: u64 = 0u64
@@ -156,18 +199,33 @@ priv fn native_proof_inner(host: str, kind: str, call: std.json.Value, result: s
                 if (try std.json.Value.parse(btxt)) is .Ok(p) { val = unwrap_value(p)?; found = found + 1u64 }
             }
             if found != 1u64 { fail missing_ev("missing native proof") }
-        } else { val = unwrap_value(output)?; if output.as_str() is .Some(s) { let _ = mono_kit.parse_json(s)? } }
+        } else { val = unwrap_value(output)?; if kind == "record" { if output.as_str() is .Some(s) { let _ = mono_kit.parse_json(s)? } } }
+        if kind == "workspace" && cname != (mono_kit.json_str(proof, "tool") ?? "") && cname != "exec" { fail missing_ev("missing native proof") }
     } else {
         if call_id.is_empty() { fail missing_ev("missing native proof") }
-        let _ = claude_block(call, "tool_use", call_id)?
-        let content = at_keys(claude_block(result, "tool_result", call_id)?, ["content"])?
+        let c = claude_block(call, "tool_use", call_id)?
+        let r = claude_block(result, "tool_result", call_id)?
+        if kind == "workspace" && mono_kit.json_str(c, "name") != mono_kit.json_str(proof, "tool") { fail missing_ev("missing native proof") }
+        let content = at_keys(r, ["content"])?
+        answer = content.clone()
         val = unwrap_value(content)?
-        if content.as_str() is .Some(s) { let _ = mono_kit.parse_json(s)? }
+        if kind == "record" { if content.as_str() is .Some(s) { let _ = mono_kit.parse_json(s)? } }
     }
-    if !val.is_object() && !val.is_array() { fail missing_ev("missing native proof") }
-    ok_proof(val)
+    if kind == "record" {
+        if !val.is_object() && !val.is_array() { fail missing_ev("missing native proof") }
+        return ok_proof(val)
+    }
+    let p_val = mono_settings.obj_get(proof, "path") ?? std.json.Value.Null
+    if !p_val.is_array() { fail missing_ev("missing native proof") }
+    let p_list = jlist(p_val)
+    let leaf = at_val_keys(val, p_list)?
+    let eq_val = mono_settings.obj_get(proof, "equals") ?? std.json.Value.Null
+    let p_strs = p_list.map(|x| x.as_str() ?? js_to_string(x))
+    let all_named = named_values(jobj([("content", answer), ("extra", mono_settings.obj_get(result, "tool_use_result") ?? std.json.Value.Null)]), p_strs, "")
+    let ok = json_deep_eq(leaf, eq_val) && all_named.all(|item| match item { .Some(x) => json_deep_eq(x, eq_val), .None => false })
+    ProofResult { status: if ok { "confirmed" } else { "mismatch" }, value: std.json.Value.Null, role: .None, phase: .None, message_id: .None }
 }
 
-pub fn native_proof(host: str, kind: str, call: std.json.Value, result: std.json.Value, call_id: str) -> ProofResult {
-    native_proof_inner(host, kind, call, result, call_id) catch { mono_kit.CmdError { .. } => ProofResult { status: "unverified", value: std.json.Value.Null, role: .None, phase: .None, message_id: .None } }
+pub fn native_proof(host: str, kind: str, call: std.json.Value, result: std.json.Value, call_id: str, proof: std.json.Value = std.json.Value.Null) -> ProofResult {
+    native_proof_inner(host, kind, call, result, call_id, proof) catch { mono_kit.CmdError { .. } => ProofResult { status: "unverified", value: std.json.Value.Null, role: .None, phase: .None, message_id: .None } }
 }

@@ -173,17 +173,18 @@ priv fn turn_json(t: ParentTurn, q_override: Option<Option<str>>, extra: Vec<(st
     jobj(ps)
 }
 
-pub fn text_exchanges(host: str, rows: Vec<TraceRow>, calls: Vec<ToolCall>, expected_replies: std.json.Value, start_line: i64, idle_cont: Option<str>, clarifications: Option<std.json.Value>) -> Vec<std.json.Value> fails { mono_kit.CmdError } {
-    validate_replies(expected_replies)?
+pub fn completed_trace(host: str, rows: Vec<TraceRow>, calls: Vec<ToolCall>) -> bool fails { mono_kit.CmdError } { let (_, _, ok) = turn_state(host, rows, calls)?; ok }
+pub fn parent_turns(host: str, rows: Vec<TraceRow>, calls: Vec<ToolCall>) -> Vec<ParentTurn> fails { mono_kit.CmdError } { let (tl, al, _) = turn_state(host, rows, calls)?; parent_turns_with(host, rows, tl, al) }
+pub fn codex_terminals(rows: Vec<TraceRow>) -> Vec<TraceRow> fails { mono_kit.CmdError } { let (tl, _, _) = turn_state("codex", rows, audit_rows("codex", rows)?)?; rows.filter(|r| tl.contains(r.line)) }
+
+pub fn text_stage_turns(host: str, rows: Vec<TraceRow>, calls: Vec<ToolCall>, expected_replies: std.json.Value, start_line: u64, idle_cont: Option<str>, clarifications: Option<std.json.Value>) -> (Vec<ParentTurn>, Vec<std.json.Value>, Vec<std.json.Value>, Vec<u64>, Set<u64>) fails { mono_kit.CmdError } {
     validate_clarifications(clarifications, .Some(expected_replies.clone()), idle_cont)?
-    let (term_lines, act_lines, complete) = turn_state(host, rows, calls)?
-    if !complete { fail missing_ev("successful final parent terminal missing") }
-    if start_line < 0i64 || (start_line > 0i64 && match rows.find(|r| r.line == start_line.to_u64()) { .Some(r) => native_proof(host, "terminal", std.json.Value.Null, r.value, "").status != "confirmed", .None => true }) { fail missing_ev("native stage start boundary missing") }
+    let (term_lines, act_lines, _) = turn_state(host, rows, calls)?
     let (turns, nudges, clarified): (Vec<ParentTurn>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [])
     let (clar_qs, extra_lines, reply_lines): (Vec<str>, Vec<u64>, Set<u64>) = ([], [], Set.new<u64>())
     let (idx, clar_max, clar_reply) = (0u64, match clarifications { .Some(c) => (mono_settings.as_js_safe_int(mono_settings.obj_get(c, "max") ?? std.json.Value.Null) ?? 0i64).to_u64(), .None => 0u64 }, match clarifications { .Some(c) => mono_kit.json_str(c, "reply") ?? "", .None => "" })
     for turn in parent_turns_with(host, rows, term_lines, act_lines) {
-        if turn.line <= start_line.to_u64() { continue }
+        if turn.line <= start_line { continue }
         if mono_settings.list_at(expected_replies, idx) is .Some(exp) {
             if host == "claude" && progress_only(exp, turn.text) {
                 let .Some(tr) = turn.reply else { continue }
@@ -203,6 +204,16 @@ pub fn text_exchanges(host: str, rows: Vec<TraceRow>, calls: Vec<ToolCall>, expe
         }
         let has_reply = turn.reply.is_some(); turns.push(turn.clone()); if has_reply { idx = idx + 1u64 }
     }
+    (turns, nudges, clarified, extra_lines, reply_lines)
+}
+
+pub fn text_exchanges(host: str, rows: Vec<TraceRow>, calls: Vec<ToolCall>, expected_replies: std.json.Value, start_line: i64, idle_cont: Option<str>, clarifications: Option<std.json.Value>) -> Vec<std.json.Value> fails { mono_kit.CmdError } {
+    validate_replies(expected_replies)?
+    validate_clarifications(clarifications, .Some(expected_replies.clone()), idle_cont)?
+    let (_, _, complete) = turn_state(host, rows, calls)?
+    if !complete { fail missing_ev("successful final parent terminal missing") }
+    if start_line < 0i64 || (start_line > 0i64 && match rows.find(|r| r.line == start_line.to_u64()) { .Some(r) => native_proof(host, "terminal", std.json.Value.Null, r.value, "").status != "confirmed", .None => true }) { fail missing_ev("native stage start boundary missing") }
+    let (turns, nudges, clarified, extra_lines, reply_lines) = text_stage_turns(host, rows, calls, expected_replies, start_line.to_u64(), idle_cont, clarifications)?
     if turns.any(|t| !visible_text(t.text)) { fail mono_kit.err("completed parent stage turn has no final text") }
     let (exchanges, cursor, items): (Vec<std.json.Value>, i64, Vec<std.json.Value>) = ([], -1i64, jlist(expected_replies))
     for i in 0u64..items.len() {

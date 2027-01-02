@@ -513,17 +513,18 @@ test('the config check and the launch agree on aliases (MONO-548): the alias pas
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });
 
-test('skills selection reads the product settings with the choices file over them', () => {
+test('skills selection reads the product settings with the choices file over them', (t) => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-skills-select-'));
   try {
     const own = path.resolve(import.meta.dirname, '..');
+    const monoBin = process.env.MONO_BIN || path.join(own, 'bin/mono');
     fs.mkdirSync(path.join(scratch, '.agents'));
     const file = path.join(scratch, CONFIG_FILE);
     fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' }, workflows: { implementation: null } }));
     const select = () => {
       const request = path.join(scratch, `request-${crypto.randomUUID()}.json`);
       fs.writeFileSync(request, JSON.stringify({ configFile: file, worktree: own, base: 'HEAD', head: 'HEAD', purpose: 'change' }));
-      const result = spawnSync(process.execPath, ['scripts/skills-select.mjs', request], { encoding: 'utf8' });
+      const result = spawnSync(monoBin, ['skills', 'select', request], { encoding: 'utf8' });
       assert.equal(result.status, 0, result.stderr);
       return JSON.parse(result.stdout);
     };

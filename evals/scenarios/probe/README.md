@@ -1,14 +1,14 @@
 # Проба хостов
 
 Текущий текстовый формат: `text/stage-messages.json` — конструктивные образцы
-всех шести этапов без окон. `scripts/skills-dialogue.test.mjs` пропускает их
-через активный драйвер, trace и probe в обоих нативных форматах. Это не живой
+всех шести этапов без окон. `scripts/mono-skills.test.mjs` и тесты `native/mono_skills/` проверяют их
+через нативный драйвер, trace и probe в обоих форматах. Это не живой
 прогон моделей и не доказательство видимости в приложениях.
 
 ## Локальная проверка
 
 ```bash
-node --test scripts/skills-probe.test.mjs
+node --test scripts/mono-skills.test.mjs
 bin/mono skills probe --text <request.json>
 bin/mono skills trace <request.json>
 ```

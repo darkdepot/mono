@@ -1,0 +1,420 @@
+namespace mono_skills
+
+priv fn git_pack_out(git_bin: str, pack_root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { mono_kit.CmdError } {
+    let full: Vec<str> = ["-C", pack_root.clone()]; for a in args { full.push(a.clone()) }
+    let r = mono_kit.run_cmd(git_bin, full, mono_kit.RunOptions { timeout_ms: 60_000u64 }) catch { _ => fail mono_kit.err("pack checkout: a versioned checkout is required") }
+    if r.timed_out || r.exit_code != .Some(0u8) { fail mono_kit.err("pack checkout: a versioned checkout is required") }
+    mono_kit.trim_js(r.stdout)
+}
+
+pub fn check_pack(pack_root: str, head: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+    if !regex.is_match(mono_kit.compile_re("^[a-f0-9]{40}$")?, head) { fail mono_kit.err("pack revision: selected commit required") }
+    let git_bin = mono_kit.require_working_git()?
+    let (checkout, revision, d1) = (git_pack_out(git_bin, pack_root, ["rev-parse", "--show-toplevel"])?, git_pack_out(git_bin, pack_root, ["rev-parse", "HEAD"])?, git_pack_out(git_bin, pack_root, ["status", "--porcelain", "--untracked-files=no"])?)
+    let d2 = if !d1.is_empty() { d1 } else { git_pack_out(git_bin, pack_root, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--", "skills", "references", "templates", "scripts", "agents", "hooks", ".claude-plugin", ".codex-plugin", ".mcp.json", "package.json"])? }
+    if mono_kit.realpath_existing(checkout)? != mono_kit.realpath_existing(pack_root)? { fail mono_kit.err("pack checkout: packRoot must be the checkout root") }
+    if revision != head { fail mono_kit.err("pack revision differs from selection.head") }
+    if !d2.is_empty() { fail mono_kit.err("pack execution files changed since selection.head") }
+}
+
+priv fn project_identity(data: std.json.Value, name: str) -> std.json.Value fails { mono_kit.CmdError } {
+    if !data.is_object() || !is_uuid(mono_kit.json_str(data, "id") ?? "") || mono_kit.json_str(data, "name") != .Some(name.clone()) || !(mono_kit.json_str(data, "url") ?? "").starts_with("https://linear.app/monotest/") { fail mono_kit.err("invalid run project read-back manifest") }
+    data.clone()
+}
+
+pub fn scenario_prompt(scenario: std.json.Value, brief: str, has_seed: bool, seed_project_file: str, project_name: str, project_file: str, project: Option<std.json.Value>, next: Option<str>, pack_root: str, paper: Option<std.json.Value>, design_memory_file: str, design_memory: Option<std.json.Value>, product_name: str, skill_prefix: str, route_hint: Option<str>, continued: Option<str>) -> str fails { mono_kit.CmdError } {
+    for (k, v) in [("projectFile", project_file.clone()), ("packRoot", pack_root.clone())] { if !v.starts_with("/") || ((try std.path.file_name_in(.Posix, v)).ok() ?? "") == "undefined" { fail mono_kit.err("absolute $k required") } }
+    if has_seed && project.is_none() && !seed_project_file.starts_with("/") { fail mono_kit.err("absolute seedProjectFile required") }
+    if mono_kit.is_js_blank(project_name) { fail mono_kit.err("projectName required") }
+    if continued is .Some(c) { if c != "self" && c != "parent" { fail mono_kit.err("continued must be self or parent") } }
+    let owner = match continued {
+        .Some("parent") => "Владелец вернулся в эту родительскую сессию после отдельной сессии Design: проверяем скиллы $product_name с имитированным владельцем. Сверь запись Design свежим чтением. Драйвер отвечает обычным текстом на последнее сообщение завершённого хода. Владелец явно начинает указанный этап в этом же разговоре; правила проверяемой версии не меняй.",
+        .Some("self") => "Это тот же разговор владельца тестового продукта: проверяем скиллы $product_name с имитированным владельцем. Предыдущий этап завершён в этом разговоре, следующий идёт здесь же. Драйвер отвечает обычным текстом на последнее сообщение завершённого хода. Владелец явно начинает указанный этап; правила проверяемой версии не меняй.",
+        _ => "Это отдельная сессия владельца тестового продукта: проверяем скиллы $product_name с имитированным владельцем. Драйвер отвечает обычным текстом на последнее сообщение завершённого хода. Владелец явно начинает указанный этап; правила проверяемой версии не меняй.",
+    }
+    let entry = match project {
+        .Some(p) => "Проект уже существует: ${p.encode()}. Перед записью прочитай его через monotest; id, имя и пространство обязаны совпасть. Используй только этот проект, новый не создавай.",
+        .None => if has_seed { "Посев уже выполнен отдельным ходом. Прочитай указатель $seed_project_file, затем свежий RetrieveEntities этого проекта monotest. Используй только его; новый проект не создавай. Не переписывай маршрут посева из-за поля followingStage." } else { "Idea не имеет посева. Новую идею и проект назови $project_name; проект создаёт сам этап только после утверждения. Похожие чужие проекты не используй." },
+    }
+    let parts: Vec<str> = [owner, entry, "В этом этапе после создания или свежего обратного чтения проекта сохрани JSON {id,name,url} ровно в $project_file; id — полный UUID проекта из RetrieveEntities (не короткий identifier вроде P-MON-40), имя $project_name. Файл находится внутри cwd и должен быть записан этим этапом. Это указатель для соседнего этапа, не доказательство проверки записей. Версии документов и комментариев всегда бери из свежего чтения, не из рецепта. Все команды пака из $pack_root."]
+    if paper is .Some(pp) {
+        let dm_label = match design_memory { .Some(dm) => if is_tr(dm, "seedInSetup") { "Подготовленная память" } else { "Посей память" }, .None => "Посей память" }
+        parts.push("Инструмент задачи — Paper: владелец назвал его для этой проверки; настройку design.tool продукта не записывай. Paper только через предоставленный guard; в каждом вызове явный fileId из списка ${(mono_settings.obj_get(pp, "fileIds") ?? mono_settings.empty_list()).encode()}. Песочница тестовой задачи — первый файл списка. Рабочий файл — второй разрешённый файл. Общие образцы и страницы других прогонов доступны для чтения. Рисуй на странице тестовой задачи в песочнице. При утверждении переноси на страницы своего run project в рабочем файле по правилам этапа. Продукт и конфиг уже в cwd; память тестового продукта в $design_memory_file. $dm_label: ${match design_memory { .Some(dm) => dm.encode(), .None => "null" }}. Не меняй owner-taste или память другого продукта. Guard копирует только названные Paper export файлы в доступный каталог прогона и возвращает новые пути. Сохрани итоговые пары PNG и JSON по правилам утверждения. Архив утверждённых файлов продукта: ${std.path.join_in(.Posix, parent_dir(design_memory_file), "approved")}. Не используй активный файл владельца.")
+    }
+    let (stage, sc_prompt, next_s) = (mono_kit.json_str(scenario, "stage") ?? "", mono_kit.json_str(scenario, "prompt") ?? "", next.clone() ?? "none")
+    let cont_note = if mono_kit.json_str(scenario, "continuation") == .Some("same-session") { if next == .Some("design") { "; после отдельной сессии Design владелец вернётся в этот разговор" } else { " в этом же разговоре: после вызова закончи ход" } } else { "" }
+    parts.push("Бриф владельца: $brief")
+    parts.push("Этап под проверкой: $stage. Следующий этап после завершения (followingStage): $next_s. Это выход текущего этапа, не маршрут его посева. ${route_hint ?? ""}")
+    parts.push("Начни $skill_prefix:$stage. $sc_prompt")
+    parts.push("Для проверяемых записей Codex каждый monotest MCP вызывай отдельным exec строго в форме const r = await tools.<имя>(<JSON>); text(r); с буквальным JSON аргументов. Не объединяй MCP-вызовы в один exec. Это сохраняет связь запроса, ответа и свежего чтения.")
+    parts.push("Проверяем только этот этап до результата разговора с владельцем. Соблюдай правила установленной версии этапа. Не выполняй сам следующий этап: для вызова следующего этапа после разрешающего ответа используй mcp__stage_driver__start_stage с stage=followingStage и projectId текущего проекта. Это перехват вызова, следующий этап выполнит драйвер$cont_note. Нет согласия на старт или нет этого инструмента — следующего вызова нет. Собственная запись старта Handoff остаётся в Handoff. Не начинай реализацию, доставку или установку.")
+    std.text.join(parts, "\n\n")
+}
+
+priv struct SeedPromptArgs { project_name: str, project_file: str, dump_dir: str, brief: str }
+priv fn seed_prompt(seed: std.json.Value, a: SeedPromptArgs) -> str {
+    let parts: Vec<str> = [
+        "Только посев входа в monotest, без окон и вызова этапов. Создай один свежий проект ${a.project_name}. Не используй похожие проекты. Все записи Linear только monotest после подтверждения пространства чтением. Подготовка синтетических Paper-страниц, если задана в designMemory.instructions, только через guard в переданных fileId.",
+        "Бриф изменения существующего тестового продукта: ${a.brief}",
+        "Рецепт посева:\n${std.json.encode_pretty_with(seed, std.json.PrettyOptions { indent: 2u64 })}",
+    ]
+    if is_tr(seed, "prdApprovalTemplate") { parts.push("prdApprovalTemplate публикуй дословно, заменяя только placeholders свежими id/версиями из обратного чтения. Его next — вход этапа под проверкой; менять его нельзя.") }
+    parts.push("После посева прочитай проект и сохрани {id,name,url} в ${a.project_file}; id — полный UUID проекта из RetrieveEntities (не короткий identifier вроде P-MON-40), name=${a.project_name}.")
+    if mono_kit.json_str(seed, "entryStage") is .Some(es) { if !es.is_empty() { parts.push("Сохрани свежие сырые ответы RetrieveEntities проекта и всех страниц комментариев в ${a.dump_dir}: project.json и comments-N.json. Также RetrieveEntities PRD в prd.json. Ответы не сочиняй. Драйвер сам сверит проект и маршрут. Ожидаемый вход: $es.") } }
+    parts.push("Закончи ход после обратного чтения. Этап ещё не начинай: драйвер сначала проверяет посев.")
+    std.text.join(parts, "\n\n")
+}
+
+priv fn design_product_directory(config: std.json.Value, repo: str, design_root: str) -> str needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let pname = mono_kit.json_str(config, "projectName") ?? ""
+    if mono_kit.is_js_blank(pname) || repo.is_empty() { fail mono_kit.err("bad-record: projectName and repository required") }
+    let s = mono_kit.re_replace_all(mono_kit.compile_re("[^a-z0-9]+")?, std.text.lower(pname), "-")
+    if s.starts_with("-") { s = s[1u64..s.len()].clone() }
+    if s.ends_with("-") { s = s[0u64..(s.len() - 1u64)].clone() }
+    if s.is_empty() { fail mono_kit.err("bad-record: projectName slug is empty") }
+    let (first, n) = (std.path.join_in(.Posix, design_root, if s == "mono-agent-workflow" { "mono" } else { s }), 1u64)
+    loop {
+        let dir = if n == 1u64 { first.clone() } else { "$first-$n" }
+        let mem = std.path.join_in(.Posix, dir, "memory.md")
+        if !mono_kit.exists_follow(mem) || mono_kit.read_text_lossy(mem)?.split("\n")[0u64].replace("\r", "") == "Репозиторий: $repo" { return dir }
+        n = n + 1u64
+    }
+}
+
+pub fn test_design_home(design_memory_file: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } fails { mono_kit.CmdError } {
+    let err_msg = "designMemoryFile must be in the test home under .mono/design/<product>/memory.md"
+    let (product, root) = (parent_dir(design_memory_file), parent_dir(parent_dir(design_memory_file)))
+    let (mono_dir, home) = (parent_dir(root), parent_dir(parent_dir(root)))
+    let (mono_name, prod_name) = ((try std.path.file_name_in(.Posix, mono_dir)).ok() ?? "", (try std.path.file_name_in(.Posix, product)).ok() ?? "")
+    let expected = std.path.join_in(.Posix, std.path.join_in(.Posix, std.path.join_in(.Posix, std.path.join_in(.Posix, home, mono_name), "design"), prod_name), "memory.md")
+    if !design_memory_file.starts_with("/") || !mono_kit.is_mono_home_name(mono_name) || design_memory_file != expected { fail mono_kit.err(err_msg) }
+    for entry in [home.clone(), mono_dir, root.clone(), product.clone(), design_memory_file.clone(), std.path.join_in(.Posix, product, "approved")] {
+        if mono_kit.lstat_opt(entry) is .Some(st) { if st.kind == std.sys.FileKind.Symlink { fail mono_kit.err(err_msg) } }
+    }
+    if mono_kit.exists_follow(home) { if mono_kit.realpath_existing(home)? == mono_kit.realpath_existing(mono_kit.home_dir()?)? { fail mono_kit.err(err_msg) } }
+    if design_product_directory(mono_kit.parse_json(mono_kit.read_text_lossy(mono_settings.config_file(cwd))?)?, mono_kit.resolve_abs(cwd)?, root)? != product { fail mono_kit.err(err_msg) }
+    home
+}
+
+priv fn default_verify(run: std.json.Value, run_req: std.json.Value, project: Option<std.json.Value>, out_dir: str, resume_ev: Option<str>, review: Option<std.json.Value>, review_reason: Option<str>) -> std.json.Value needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let (host, pid, trace_p) = (mono_kit.json_str(run_req, "host") ?? "", match project { .Some(p) => mono_kit.json_str(p, "id") ?? mono_kit.json_str(p, "uuid") ?? "", .None => "" }, mono_kit.json_str(run, "trace") ?? "")
+    let ssl = (mono_settings.as_js_safe_int(og(run, "stageStartLine")) ?? 0i64).to_u64()
+    let end_l: Option<u64> = match mono_settings.as_js_safe_int(og(run, "endLine")) { .Some(n) => if n >= 0i64 { .Some(n.to_u64()) } else { .None }, .None => .None }
+    let starts: Vec<std.json.Value> = trace_stage_starts(host, trace_p, ssl, end_l, pid).map(|s| jobj([("stage", mono_settings.jstr(s.stage)), ("projectId", mono_settings.jstr(s.project_id)), ("line", jnum(s.line))]))
+    let (ev_path, run_st) = (resume_ev.clone() ?? std.path.join_in(.Posix, out_dir, "review-evidence.json"), mono_kit.json_str(run, "status") ?? "")
+    if resume_ev is .Some(rp) {
+        let saved = mono_kit.parse_json(mono_kit.read_text_lossy(rp)?)?
+        if starts.is_empty() && is_uuid(pid) { for s in jlist(og(saved, "starts")) { if mono_kit.json_str(s, "stage").is_some() && mono_kit.json_str(s, "projectId") == .Some(pid.clone()) { starts.push(s.clone()) } } }
+    } else {
+        std.sys.Fs.make_dir_all(out_dir) catch { e => fail mono_kit.io_err(e) }
+        let pj = project.clone() ?? std.json.Value.Null
+        let ev_ps: Vec<(str, std.json.Value)> = [("host", mono_settings.jstr(host)), ("trace", og(run, "trace")), ("project", pj.clone()), ("starts", mono_settings.json_list(move starts.clone())), ("verified", mono_settings.jbool(review.is_some() && run_st != "failed"))]
+        if review is .Some(rv) { ev_ps.push(("review", rv.clone())) }
+        ev_ps.push(("request", jobj([("project", move pj), ("projectName", mono_settings.get_path(run_req, "context.projectName") ?? std.json.Value.Null)])))
+        write_text_file(ev_path, mono_kit.format_json_pretty(jobj(ev_ps)))?
+    }
+    if run_st == "failed" {
+        let ps: Vec<(str, std.json.Value)> = [("status", mono_settings.jstr("failed")), ("reason", mono_settings.jstr(mono_kit.json_str(run, "reason") ?? "stage failed")), ("starts", mono_settings.json_list(move starts)), ("reviewEvidence", mono_settings.jstr(ev_path)), ("unverifiedRecordsOnly", mono_settings.jbool(false))]
+        if review is .Some(rv) { ps.push(("review", rv.clone())) }
+        return jobj(ps)
+    }
+    if review is .Some(rv) { return jobj([("status", og(rv, "status")), ("reason", og(rv, "reason")), ("url", og(rv, "url")), ("review", rv.clone()), ("starts", mono_settings.json_list(move starts)), ("reviewEvidence", mono_settings.jstr(ev_path)), ("unverifiedRecordsOnly", mono_settings.jbool(false))]) }
+    jobj([("status", mono_settings.jstr("unverified")), ("reason", mono_settings.jstr(review_reason ?? "Linear records require manual verification (skills-records removed)")), ("starts", mono_settings.json_list(move starts)), ("reviewEvidence", mono_settings.jstr(ev_path)), ("unverifiedRecordsOnly", mono_settings.jbool(run_st == "passed"))])
+}
+
+priv fn stage_ready(prev: Option<std.json.Value>) -> bool {
+    let .Some(p) = prev else { return false }
+    mono_kit.json_str(p, "status") == .Some("passed") || (mono_kit.json_str(p, "runStatus") == .Some("passed") && mono_settings.path_bool(p, "records.unverifiedRecordsOnly") == .Some(true))
+}
+
+priv fn has_stage_signal(prev: Option<std.json.Value>, next_stage: str, current_proj: Option<std.json.Value>) -> bool {
+    let .Some(p) = prev else { return false }
+    let exp_id = match current_proj { .Some(pr) => mono_kit.json_str(pr, "id") ?? mono_kit.json_str(pr, "uuid") ?? "", .None => "" }
+    jlist(mono_settings.get_path(p, "records.starts") ?? mono_settings.empty_list()).any(|sig| mono_kit.json_str(sig, "stage") == .Some(next_stage.clone()) && match mono_settings.obj_get(sig, "projectId") { .None => true, .Some(pv) => is_uuid(exp_id) && pv.as_str() == .Some(exp_id.clone()) })
+}
+
+priv fn rubric_digest(v: std.json.Value) -> str { mono_kit.sha256_str(v.encode()) }
+
+priv fn verify_saved_files(results: Vec<std.json.Value>) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    for item in results {
+        for pair in req_list(item, "files")? {
+            let fl = jlist(pair)
+            if fl.len() != 2u64 { fail mono_kit.err("saved suite evidence changed; resume refused") }
+            let (fp, fh) = (fl[0u64].as_str() ?? "", fl[1u64].as_str() ?? "")
+            if fp.is_empty() || !mono_kit.exists_follow(fp) || mono_kit.sha256_file(fp)? != fh { fail mono_kit.err("saved suite evidence changed; resume refused") }
+        }
+    }
+}
+
+priv fn parent_continues(sessions: Vec<(str, Option<std.json.Value>, Option<str>)>) -> bool {
+    let i = sessions.len()
+    while i > 0u64 { i = i - 1u64; if sessions[i].0 != "design" { return sessions[i].2 == .Some("same-session") } }
+    false
+}
+
+priv fn save_suite_state(state_file: str, req_digest: str, saved_rev: u64, resume: bool, saved_started: str, checkpoints: Vec<std.json.Value>, saved_results: Vec<std.json.Value>, export_leftovers: Vec<str>) needs { std.sys.Fs } fails { mono_kit.CmdError } {
+    let merged = checkpoints.clone()
+    for old in saved_results {
+        let (ou, os, oh) = (mono_kit.json_str(old, "unit"), mono_kit.json_str(old, "scenario"), mono_kit.json_str(old, "host"))
+        if !checkpoints.any(|c| mono_kit.json_str(c, "unit") == ou && mono_kit.json_str(c, "scenario") == os && mono_kit.json_str(c, "host") == oh) { merged.push(old.clone()) }
+    }
+    let payload = jobj([("requestDigest", mono_settings.jstr(req_digest)), ("revision", jnum(saved_rev + (if resume { 1u64 } else { 0u64 }))), ("startedAt", mono_settings.jstr(saved_started)), ("results", mono_settings.json_list(move merged)), ("exportLeftovers", jstrs(export_leftovers))])
+    let tmp = "$state_file.tmp"
+    write_exclusive_json(tmp, mono_kit.json_set_field(payload.clone(), "digest", mono_settings.jstr(rubric_digest(payload)))?)?
+    mono_kit.rename_path(tmp, state_file)?
+}
+
+priv fn close_rec_opt(move rec_opt: Option<Recording>) needs { std.sys.Fs, std.sys.Process, mono_posix.PosixOps } { if move rec_opt is .Some(rec) { close_recording(move rec) } }
+
+priv fn find_known_pid(checkpoints: Vec<std.json.Value>, saved: Vec<std.json.Value>, u: str, k: str, h: str) -> str {
+    for exact in [true, false] {
+        for list in [checkpoints.clone(), saved.clone()] {
+            if list.find(|r| mono_kit.json_str(r, "unit") == .Some(u.clone()) && (!exact || mono_kit.json_str(r, "scenario") == .Some(k.clone())) && mono_kit.json_str(r, "host") == .Some(h.clone()) && is_tr(r, "project")) is .Some(kr) {
+                return mono_settings.path_str(kr, "project.id") ?? mono_settings.path_str(kr, "project.uuid") ?? ""
+            }
+        }
+    }
+    ""
+}
+
+priv fn set_st_why(v: std.json.Value, st: str, why: str) -> std.json.Value fails { mono_kit.CmdError } { jset(jset(v, "status", mono_settings.jstr(st))?, "reason", mono_settings.jstr(why))? }
+
+pub fn run_suite(request: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+    let _ = req_obj(request, "suite request")?
+    let (started_at, suite_start_ns) = (std.time.format_rfc3339(std.sys.Clock.wall()), std.sys.Clock.now())
+    let (selection, cat) = (req_obj(mono_kit.parse_json(mono_kit.read_text_lossy(req_str(request, "selectionFile")?)?)?, "selection")?, load_catalog(req_str(request, "indexFile")?)?)
+    if mono_kit.json_str(selection, "indexFile") != .Some(cat.index_file.clone()) || mono_kit.json_str(selection, "catalogDigest") != .Some(cat.digest.clone()) { fail mono_kit.err("selection catalog changed") }
+    let (pack_root, sel_head) = (req_str(request, "packRoot")?, mono_kit.json_str(selection, "head") ?? "")
+    check_pack(pack_root, sel_head)?
+    let (run_id, out_dir, cwd) = (mono_kit.json_str(request, "runId") ?? "", mono_kit.json_str(request, "outputDir") ?? "", mono_kit.json_str(request, "cwd") ?? "")
+    if !regex.is_match(mono_kit.compile_re("^[a-z0-9][a-z0-9-]{0,63}$")?, run_id) || !out_dir.starts_with("/") || !cwd.starts_with("/") { fail mono_kit.err("runId and absolute outputDir/cwd required") }
+    let (sel_units, sel_exp, sel_hosts) = (req_list(selection, "units")?, req_list(selection, "expectedItems")?, mono_settings.arr_strs(og(selection, "hosts")) ?? [])
+    if sel_hosts.is_empty() { fail mono_kit.err("invalid saved selection") }
+    let release = mono_kit.json_str(selection, "purpose") == .Some("release") && mono_settings.obj_has(cat.index, "release")
+    if release {
+        if !nonempty(mono_settings.obj_get(request, "releaseStartReason")) || sel_units.len() != 1u64 || is_tr(sel_units[0u64], "seed") { fail mono_kit.err("release requires a seedless chain and explicit orchestrator start reason") }
+        let chain = (mono_settings.arr_strs(mono_settings.get_path(cat.index, "release.stages") ?? std.json.Value.Null) ?? []).map(|sid| "$sid/${match cat.stages.lookup(sid) { .Some(st) => st.main, .None => "" }}")
+        if mono_settings.arr_strs(og(sel_units[0u64], "scenarios")) != .Some(chain.clone()) || chain.is_empty() || mono_kit.json_str(sel_units[0u64], "target") != .Some(chain[0u64].clone()) { fail mono_kit.err("release selection differs from the complete catalog plan") }
+    }
+    let live = release || mono_settings.path_bool(request, "live") == .Some(true)
+    let proof = match mono_settings.obj_get(request, "workspaceProof") { .None => default_monotest_proof(), .Some(v) => if v.is_null() { default_monotest_proof() } else { v } }
+    if !is_pinned_monotest_proof(proof) { fail mono_kit.err("suite requires the pinned Mono Test workspace proof") }
+    if mono_settings.is_json_truthy(mono_settings.get_path(request, "mcpServers.paper") ?? std.json.Value.Null) { fail mono_kit.err("Paper must be configured through the file guard") }
+    let expected_calc: Vec<std.json.Value> = []
+    for u in sel_units {
+        let (uid, uscs) = (req_str(u, "id")?, mono_settings.arr_strs(og(u, "scenarios")) ?? fail mono_kit.err("invalid saved selection"))
+        for h in sel_hosts { for k in uscs { expected_calc.push(jobj([("id", mono_settings.jstr("$uid:$k:$h")), ("source", mono_settings.jstr("scenario")), ("expectation", mono_settings.jstr("$k / $h / $uid: conversation, word replies and fresh monotest records")), ("unit", mono_settings.jstr(uid)), ("scenario", mono_settings.jstr(k)), ("host", mono_settings.jstr(h))])) } }
+    }
+    if mono_settings.json_list(move expected_calc).encode() != og(selection, "expectedItems").encode() { fail mono_kit.err("saved expected items do not match selected units") }
+    let (resume, review_file) = (is_tr(request, "resume"), opt_truthy_str(request, "reviewFile")?)
+    let review_entries: Option<Vec<std.json.Value>> = match review_file { .None => .None, .Some(rf) => { let raw = mono_kit.parse_json(mono_kit.read_text_lossy(rf)?)?; .Some(if raw.is_array() { jlist(raw) } else { [raw] }) } }
+    let exec_req_ps: Vec<(str, std.json.Value)> = []; for (k, v) in mono_settings.js_obj_entries(request) { if k != "resume" && k != "reviewFile" { exec_req_ps.push((k.clone(), v.clone())) } }
+    let (req_digest, state_file) = (rubric_digest(jobj([("request", jobj(exec_req_ps)), ("selection", selection.clone())])), std.path.join_in(.Posix, out_dir, "suite-state.json"))
+    let (saved_results, saved_rev, saved_started, export_leftovers): (Vec<std.json.Value>, u64, str, Vec<str>) = ([], 0u64, started_at.clone(), [])
+    if resume {
+        let sv = req_obj(mono_kit.parse_json(mono_kit.read_text_lossy(state_file)?)?, "suite state")?
+        let pp: Vec<(str, std.json.Value)> = []; for (k, v) in mono_settings.js_obj_entries(sv) { if k != "digest" { pp.push((k.clone(), v.clone())) } }
+        if mono_kit.json_str(sv, "digest") != .Some(rubric_digest(jobj(pp))) || mono_kit.json_str(sv, "requestDigest") != .Some(req_digest.clone()) { fail mono_kit.err("saved suite evidence or request changed; resume refused") }
+        saved_results = req_list(sv, "results")?; saved_rev = (mono_settings.as_js_safe_int(og(sv, "revision")) ?? 0i64).to_u64(); saved_started = mono_kit.json_str(sv, "startedAt") ?? started_at.clone()
+        for el in opt_list_or_null(sv, "exportLeftovers")? { if el.as_str() is .Some(s) { if !export_leftovers.contains(s) { export_leftovers.push(move s) } } }
+        verify_saved_files(saved_results)?
+    } else {
+        std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(out_dir), 493u32) catch { e => fail mono_kit.io_err(e) }
+        write_exclusive_json(std.path.join_in(.Posix, out_dir, "expected-items.json"), og(selection, "expectedItems"))?
+    }
+    let (result_name, uncov) = (if resume { "suite-result-${saved_rev + 1u64}.json" } else { "suite-result.json" }, opt_list_or_null(selection, "uncovered")?)
+    if !uncov.is_empty() { let r = jobj([("status", mono_settings.jstr("unverified")), ("reason", mono_settings.jstr("uncovered selection")), ("uncovered", mono_settings.json_list(move uncov)), ("items", mono_settings.empty_list()), ("results", mono_settings.empty_list())]); write_exclusive_json(std.path.join_in(.Posix, out_dir, result_name), r)?; return r }
+    if sel_exp.is_empty() { let r = jobj([("status", mono_settings.jstr("not-required")), ("items", mono_settings.empty_list()), ("results", mono_settings.empty_list())]); write_exclusive_json(std.path.join_in(.Posix, out_dir, result_name), r)?; return r }
+    let (checkpoints, manifest_dir, results): (Vec<std.json.Value>, Option<str>, Vec<std.json.Value>) = ([], .None, [])
+    for unit in sel_units {
+        let (uid, utarget, uscenarios, useed) = (req_str(unit, "id")?, req_str(unit, "target")?, mono_settings.arr_strs(og(unit, "scenarios")) ?? [], opt_truthy_str(unit, "seed")?)
+        for host in sel_hosts {
+            let project_name = "monotest-$run_id-$host-$uid"
+            let dm_file = match mono_settings.obj_get(request, "designMemoryFile") { .Some(v) => if v.as_str() is .Some(s) { s } else if v.is_object() { mono_kit.json_str(v, host) ?? "" } else { "" }, .None => "" }
+            let (project, prev_res, design_home): (Option<std.json.Value>, Option<std.json.Value>, Option<str>) = (.None, .None, .None)
+            let (chain_exchanges, sessions): (Vec<std.json.Value>, Vec<(str, Option<std.json.Value>, Option<str>)>) = ([], [])
+            for pos in 0u64..uscenarios.len() {
+                let (key, step_out, stage_start_ns) = (uscenarios[pos].clone(), std.path.join_in(.Posix, out_dir, "$uid-$host-$pos"), std.sys.Clock.now())
+                let prior = saved_results.find(|r| mono_kit.json_str(r, "unit") == .Some(uid.clone()) && mono_kit.json_str(r, "scenario") == .Some(key.clone()) && mono_kit.json_str(r, "host") == .Some(host.clone()) && is_tr(r, "runRequest"))
+                let (result, run_req_opt, observed_proj, seed_proj, paper_log): (Option<std.json.Value>, Option<std.json.Value>, Option<std.json.Value>, Option<std.json.Value>, Option<str>) = (.None, .None, .None, .None, .None)
+                let rec_opt: Option<Recording> = .None; defer { close_rec_opt(move rec_opt) }
+                let sc_opt = cat.scenarios.lookup(key)
+                let step_res = try {
+                    let sc_stage = match sc_opt { .Some(s) => s.stage.clone(), .None => "" }
+                    let (cont_sess, cont_mode): (Option<std.json.Value>, Option<str>) = (.None, .None)
+                    if sc_stage != "design" {
+                        let i = sessions.len()
+                        while i > 0u64 {
+                            i = i - 1u64
+                            if sessions[i].0 != "design" {
+                                if sessions[i].2 == .Some("same-session") {
+                                    let .Some(ps) = sessions[i].1 else { fail mono_kit.err("same-session continuation: parent conversation session missing") }
+                                    cont_sess = .Some(ps.clone()); cont_mode = .Some(if sessions[sessions.len() - 1u64].0 == "design" { "parent" } else { "self" })
+                                }
+                                break
+                            }
+                        }
+                    }
+                    if host == "codex" && sc_stage == "design" && !dm_file.is_empty() { design_home = .Some(test_design_home(dm_file, cwd)?) }
+                    let rel_des_start = match prev_res { .Some(pr) => mono_kit.json_str(pr, "stage") == .Some("design") && stage_ready(.Some(pr.clone())) && ((release && sc_stage == "tech-evaluation") || parent_continues(sessions)), .None => false }
+                    let prev_anc = match prev_res { .Some(pr) => mono_settings.path_bool(pr, "anchored") == .Some(true), .None => false }
+                    if prior is .Some(pr_item) {
+                        run_req_opt = mono_settings.obj_get(pr_item, "runRequest"); result = mono_settings.obj_get(pr_item, "run")
+                        let saved_dh: Option<str> = match run_req_opt { .Some(rr) => mono_kit.json_str(rr, "designHome"), .None => .None }
+                        if saved_dh != design_home { fail mono_kit.err("saved Design home differs from test home") }
+                        observed_proj = opt_null_obj(pr_item, "project")?; if observed_proj.is_some() { project = observed_proj.clone() }
+                        if result is .Some(r) { if mono_kit.json_str(r, "status") == .Some("passed") { for ex in jlist(mono_settings.get_path(r, "check.exchanges") ?? mono_settings.empty_list()) { chain_exchanges.push(ex.clone()) }; check_endings(chain_exchanges)? } }
+                        if pos > 0u64 && prev_anc && !rel_des_start && (!stage_ready(prev_res) || !has_stage_signal(prev_res, sc_stage, project)) { fail mono_kit.err("driver start blocked: passed rubric, scenario permission and post-reply stage signal required") }
+                    } else {
+                        if manifest_dir.is_none() { let md = std.path.join_in(.Posix, cwd, ".mono-skills-$run_id-${gen_uuid("$run_id:$out_dir")[0u64..8u64]}"); std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(md), 493u32) catch { e => fail mono_kit.io_err(e) }; manifest_dir = .Some(move md) }
+                        let .Some(sc) = sc_opt else { fail mono_kit.err("selected scenario removed: $key") }
+                        if pos > 0u64 && prev_anc && !rel_des_start && (!stage_ready(prev_res) || !has_stage_signal(prev_res, sc.stage, project)) { fail mono_kit.err("driver start blocked: passed rubric, scenario permission and post-reply stage signal required") }
+                        let (flow, pfile) = (mono_settings.get_path(sc.raw, "hosts.$host") ?? mono_settings.empty_obj(), std.path.join_in(.Posix, manifest_dir ?? cwd, "$uid-$host-$pos-project.json"))
+                        let (seed_pf, dump_d) = ("$pfile.seed.json", "$pfile.route")
+                        let seed_path: Option<str> = if pos == 0u64 && useed.is_some() { match useed { .Some(s) => .Some(s.clone()), .None => .None } } else { mono_kit.json_str(sc.raw, "seed") }
+                        if release && pos > 0u64 && project.is_none() { fail mono_kit.err("release lost its run project; no seeding permitted") }
+                        if cont_sess.is_some() && project.is_none() { fail mono_kit.err("same-session continuation lost its run project") }
+                        let seed_obj: Option<std.json.Value> = if !release && project.is_none() { match seed_path { .Some(sp) => .Some(mono_kit.parse_json(mono_kit.parse_json(mono_kit.read_text_lossy(catalog_file(cat.root, sp)?)?)?.encode().replace("<projectName>", project_name))?), .None => .None } } else { .None }
+                        let next_key: Option<str> = if pos + 1u64 < uscenarios.len() { .Some(uscenarios[pos + 1u64].clone()) } else { .None }
+                        let next_stage: Option<str> = match next_key { .Some(nk) => match cat.scenarios.lookup(nk) { .Some(ns) => .Some(ns.stage.clone()), .None => .None }, .None => mono_kit.json_str(sc.raw, "next") }
+                        let (servers, export_run_dir, paper_opt) = (jobj(mono_settings.js_obj_entries(og(request, "mcpServers"))), "", opt_null_obj(request, "paper")?)
+                        let dm_val: Option<std.json.Value> = .None
+                        if sc.stage == "design" {
+                            let .Some(pp) = paper_opt else { fail mono_kit.err("Design requires nonempty fileIds, Paper command/args and test designMemoryFile") }
+                            let fids = mono_settings.arr_strs(og(pp, "fileIds")) ?? []
+                            if fids.is_empty() || fids.any(|id| mono_kit.is_js_blank(id)) || !is_tr(pp, "command") || !og(pp, "args").is_array() || !dm_file.starts_with("/") { fail mono_kit.err("Design requires nonempty fileIds, Paper command/args and test designMemoryFile") }
+                            export_run_dir = "$step_out-exports"
+                            std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(export_run_dir), 493u32) catch { e => fail mono_kit.io_err(e) }
+                            std.sys.Fs.make_dir_all(std.path.join_in(.Posix, parent_dir(dm_file), "approved")) catch { e => fail mono_kit.io_err(e) }
+                            let (gfile, exp_dir) = (std.path.join_in(.Posix, out_dir, "$uid-$host-$pos-paper.json"), opt_truthy_str(pp, "exportDir")? ?? std.path.join_in(.Posix, mono_kit.home_dir()?, "Downloads"))
+                            write_exclusive_text(gfile, "${jset(jset(jset(pp, "exportDir", mono_settings.jstr(exp_dir))?, "exportRunDir", mono_settings.jstr(export_run_dir))?, "log", mono_settings.jstr("$gfile.jsonl"))?.encode()}\n")?
+                            paper_log = .Some("$gfile.jsonl")
+                            servers = jset(servers, "paper", jobj([("command", mono_settings.jstr("node")), ("args", jstrs([catalog_file(cat.root, mono_kit.json_str(cat.index, "paperGuard") ?? "")?, gfile]))]))?
+                            let sraw = mono_kit.parse_json(mono_kit.read_text_lossy(catalog_file(cat.root, mono_kit.json_str(sc.raw, "seed") ?? "")?)?)?
+                            if opt_null_obj(sraw, "designMemory")? is .Some(ms) {
+                                if is_tr(ms, "mainFileRequired") && (fids.len() < 2u64 || fids[0u64] == fids[1u64]) { fail mono_kit.err("Design main-file scenario requires distinct sandbox and main fileIds") }
+                                let m = jset(jset(jset(jset(ms, "memoryFile", mono_settings.jstr(dm_file))?, "firstLine", mono_settings.jstr("Репозиторий: ${mono_kit.resolve_abs(cwd)?}"))?, "fileId", mono_settings.jstr(fids[0u64]))?, "mainFileId", if fids.len() > 1u64 { mono_settings.jstr(fids[1u64]) } else { std.json.Value.Null })?
+                                dm_val = .Some(m.clone()); if seed_obj is .Some(so) { seed_obj = .Some(jset(so, "designMemory", m)?) }
+                            }
+                        }
+                        let .Some(target_sc) = cat.scenarios.lookup(utarget) else { fail mono_kit.err("selected unit target missing") }
+                        let brief = "${if release { mono_settings.path_str(cat.index, "release.brief") ?? "" } else { mono_kit.json_str(target_sc.raw, "brief") ?? "" }} Идентификатор тестового проекта этой правки: $project_name. Название колонки всегда «Источник», имя прогона в него не добавляй."
+                        let flow_er = jlist(og(flow, "expectedReplies"))
+                        if flow_er.any(|r| anchored(r)) && next_key.is_some() {
+                            let dest = next_stage ?? ""
+                            if !(sc.stage == "design" && ((release && dest == "tech-evaluation") || parent_continues(sessions))) && !flow_er.any(|r| mono_settings.path_bool(r, "outcome.startNext") == .Some(true) && permitted_stages(r).contains(dest)) { fail mono_kit.err("chain has no predefined next-stage permission") }
+                        }
+                        let rh: Option<str> = if release { mono_settings.path_str(cat.index, "release.routeHint") } else { opt_str_or(mono_kit.json_str(sc.raw, "routeHint"), match next_stage { .Some(ns) => mono_settings.path_str(cat.index, "routeHints.$ns"), .None => .None }) }
+                        let prompt = scenario_prompt(sc.raw, brief, seed_obj.is_some(), seed_pf, project_name, pfile, project, next_stage, pack_root, if sc.stage == "design" { paper_opt } else { .None }, dm_file, dm_val, mono_kit.json_str(cat.index, "productName") ?? "", mono_kit.json_str(cat.index, "skillPrefix") ?? "", rh, cont_mode)?
+                        let sc_ps: Vec<(str, std.json.Value)> = [("prompt", mono_settings.jstr(prompt)), ("brief", mono_settings.jstr(brief)), ("allowedTools", jstrs(["*"]))]
+                        for (fk, fv) in mono_settings.js_obj_entries(flow) { sc_ps.push((fk.clone(), fv.clone())) }
+                        sc_ps.push(("rubricDefinition", mono_settings.jstr(mono_kit.read_text_lossy(std.path.join_in(.Posix, parent_dir(sc.file), "rubric.md"))?)))
+                        let rr_ps: Vec<(str, std.json.Value)> = [("host", mono_settings.jstr(host)), ("cwd", mono_settings.jstr(cwd)), ("packRoot", mono_settings.jstr(pack_root)), ("outputDir", mono_settings.jstr(step_out)), ("authFile", og(request, "authFile")), ("timeoutMs", jnum(opt_pos_num(request, "timeoutMs")? ?? 1_800_000u64)), ("idleMs", jnum(20_000u64)), ("maxTurns", jnum(opt_pos_num(request, "maxTurns")? ?? 128u64)), ("mcpServers", servers), ("workspaceProof", proof.clone())]
+                        if opt_truthy_str(request, "model")? is .Some(m) { rr_ps.push(("model", mono_settings.jstr(m))) }
+                        if opt_null_obj(request, "binary")? is .Some(b) { rr_ps.push(("binary", b)) }
+                        if cont_sess is .Some(cs) { rr_ps.push(("continueSession", cs)) }
+                        if design_home is .Some(dh) { rr_ps.push(("designHome", mono_settings.jstr(dh))) }
+                        if sc.stage == "design" { rr_ps.push(("writableRoots", jstrs([parent_dir(dm_file), std.path.join_in(.Posix, parent_dir(dm_file), "approved"), export_run_dir]))) }
+                        if seed_obj is .Some(so) { rr_ps.push(("seed", jobj([("prompt", mono_settings.jstr(seed_prompt(so, SeedPromptArgs { project_name: project_name.clone(), project_file: seed_pf.clone(), dump_dir: dump_d.clone(), brief: brief.clone() }))), ("projectName", mono_settings.jstr(project_name)), ("projectFile", mono_settings.jstr(seed_pf)), ("dumpDir", mono_settings.jstr(dump_d)), ("expectedStage", og(so, "entryStage")), ("configFile", mono_settings.jstr(mono_settings.config_file(cwd)))]))) }
+                        rr_ps.push(("context", jobj([("skillPrefix", og(cat.index, "skillPrefix")), ("projectName", mono_settings.jstr(project_name)), ("projectFile", mono_settings.jstr(pfile)), ("project", project.clone() ?? std.json.Value.Null), ("entryStage", mono_settings.jstr(sc.stage)), ("followingStage", mono_settings.jopt_str(next_stage))])))
+                        rr_ps.push(("scenario", jobj(sc_ps)))
+                        let rr = jobj(rr_ps); run_req_opt = .Some(rr.clone()); write_exclusive_json("$step_out-request.json", rr)?; check_pack(pack_root, sel_head)?
+                        let exec_req = if live { let rec = start_recording("$step_out-recording") catch { e => fail missing_ev(e.message) }; let lval = jobj([("dir", mono_settings.jstr(rec.dir)), ("socket", mono_settings.jstr(rec.socket))]); close_rec_opt(move rec_opt); rec_opt = .Some(move rec); jset(rr, "live", lval)? } else { rr }
+                        let run_out = run_scenario(exec_req); result = .Some(run_out.clone())
+                        if mono_kit.json_str(run_out, "status") == .Some("passed") { let ex = jlist(mono_settings.get_path(run_out, "check.exchanges") ?? mono_settings.empty_list()); if ex.is_empty() { fail mono_kit.err("text stage exchange evidence missing") }; for x in ex { chain_exchanges.push(x.clone()) }; check_endings(chain_exchanges)? }
+                        check_pack(pack_root, sel_head)?
+                        if seed_obj.is_some() { if opt_null_obj(og(run_out, "seedRoute"), "project")? is .Some(sp) { seed_proj = .Some(project_identity(sp, project_name)?) } }
+                        let rst = mono_kit.json_str(run_out, "status") ?? ""
+                        let has_proj_rec = jlist(og(sc.raw, "expectedRecords")).any(|r| mono_kit.json_str(r, "type") == .Some("project"))
+                        if rst != "failed" && (rst == "passed" || mono_kit.exists_follow(pfile)) && (has_proj_rec || next_key.is_some() || project.is_some() || seed_obj.is_some() || mono_kit.exists_follow(pfile)) {
+                            let obs = project_identity(mono_kit.parse_json(mono_kit.read_text_lossy(pfile)?)?, project_name)?
+                            let exp_p = opt_val_or(project, seed_proj)
+                            if seed_obj.is_some() && exp_p.is_none() { fail mono_kit.err("validated seed project missing") }
+                            if exp_p is .Some(ep) { if ["id", "name", "url"].any(|f| mono_kit.json_str(obs, f) != mono_kit.json_str(ep, f)) { fail mono_kit.err("chain changed its run project") } }
+                            write_exclusive_text("$step_out-project.json", mono_kit.read_text_lossy(pfile)?)?; project = .Some(obs.clone()); observed_proj = .Some(move obs)
+                        } else if rst == "unverified" && seed_proj.is_some() { project = seed_proj.clone() }
+                    }
+                }
+                if step_res is .Err(e) { result = .Some(set_st_why(result ?? mono_settings.empty_obj(), if e.code == 2u8 { "unverified" } else { "failed" }, e.message)?) }
+                if paper_log is .Some(pl) {
+                    if mono_kit.read_text_opt(pl)? is .Some(txt) {
+                        if (try { for line in txt.split("\n") { if mono_kit.is_js_blank(line) { continue }; let ev = mono_kit.parse_json(line)?; if mono_kit.json_str(ev, "kind") == .Some("export-leftover") { let ep = mono_kit.json_str(ev, "path") ?? ""; if !ep.starts_with("/") { fail mono_kit.err("invalid export leftover path") }; if !export_leftovers.contains(ep) { export_leftovers.push(move ep) } } } }) is .Err(e) {
+                            result = .Some(set_st_why(result ?? mono_settings.empty_obj(), "failed", "Paper guard log: ${e.message}")?)
+                        }
+                    }
+                }
+                let (res_val, stage_run) = (result.clone() ?? mono_settings.empty_obj(), result.clone() ?? mono_settings.empty_obj())
+                if run_req_opt is .Some(rr) {
+                    if sc_opt.is_some() && !(live && prior.is_none() && rec_opt.is_none()) {
+                        let v_res = try {
+                            let resume_ev: Option<str> = match prior { .Some(pi) => { let ev = opt_truthy_str(pi, "reviewEvidence")?; if ev.is_none() { fail mono_kit.err("saved native review evidence missing; resume refused") }; ev }, .None => .None }
+                            let active_p = opt_val_or(opt_val_or(observed_proj, project), seed_proj)
+                            let active_pid = match active_p { .Some(ap) => mono_kit.json_str(ap, "id") ?? mono_kit.json_str(ap, "uuid") ?? "", .None => "" }
+                            let all_targets: Vec<ReviewTarget> = []
+                            for u2 in sel_units { let u2id = mono_kit.json_str(u2, "id") ?? ""; for h2 in sel_hosts { for k2 in mono_settings.arr_strs(og(u2, "scenarios")) ?? [] { all_targets.push(ReviewTarget { unit_id: u2id.clone(), scenario_key: k2.clone(), host: h2.clone(), project_id: if u2id == uid && k2 == key && h2 == host { active_pid.clone() } else { find_known_pid(checkpoints, saved_results, u2id, k2, h2) } }) } } }
+                            let (rev_val, rev_why): (Option<std.json.Value>, Option<str>) = match review_entries { .Some(es) => resolve_review_for_result(es, ReviewTarget { unit_id: uid.clone(), scenario_key: key.clone(), host: host.clone(), project_id: active_pid }, all_targets), .None => (.None, .None) }
+                            let recs = default_verify(res_val, rr, active_p, "$step_out-records", resume_ev, rev_val, rev_why)?
+                            check_pack(pack_root, sel_head)?
+                            let (rs, rec_s) = (mono_kit.json_str(res_val, "status") ?? "", mono_kit.json_str(recs, "status") ?? "")
+                            res_val = jset(jset(res_val, "records", recs)?, "status", mono_settings.jstr(if rs == "failed" || rec_s == "failed" { "failed" } else if rs != "passed" || rec_s != "passed" { "unverified" } else { "passed" }))?
+                        }
+                        if v_res is .Err(e) {
+                            let prev_rec = match prior { .Some(p) => og(p, "records"), .None => mono_settings.empty_obj() }
+                            let (pr_f, cur_f) = (mono_kit.json_str(prev_rec, "status") == .Some("failed"), mono_kit.json_str(res_val, "status") == .Some("failed"))
+                            res_val = jset(jset(res_val, "status", mono_settings.jstr(if cur_f || pr_f { "failed" } else { "unverified" }))?, "records", set_st_why(prev_rec, if pr_f { "failed" } else { "unverified" }, e.message)?)?
+                        }
+                    }
+                }
+                let ev_p = mono_settings.path_str(res_val, "records.reviewEvidence") ?? ""
+                let card_opt: Option<str> = if rec_opt.is_some() || (prior.is_some() && review_file.is_some() && !ev_p.is_empty()) {
+                    .Some(if !ev_p.is_empty() {
+                        let cv: Option<std.json.Value> = match mono_settings.get_path(res_val, "records.review") { .Some(rv) => .Some(rv), .None => match mono_settings.path_str(res_val, "records.reason") { .Some(rr) => .Some(jobj([("status", og(res_val, "status")), ("reason", mono_settings.jstr(rr))])), .None => .None } }
+                        result_card(ev_p, cv) catch { e => "Свежее чтение Mono Test не получено: ${e.message}" }
+                    } else { let pn_opt: Option<str> = match opt_val_or(observed_proj, project) { .Some(p) => mono_kit.json_str(p, "name"), .None => .None }; "Итог прогона Mono Test\n\nПроект: ${pn_opt ?? project_name}\nПроверка записей: ${mono_kit.json_str(res_val, "status") ?? ""}" })
+                } else { .None }
+                if rec_opt.is_some() {
+                    let rec_m = move rec_opt; rec_opt = .None
+                    if move rec_m is .Some(rec) {
+                        let card = card_opt ?? ""
+                        match (try finish_recording(move rec, card)) {
+                            .Ok(v) => { stage_run = jset(stage_run, "video", mono_settings.jstr(v))?; res_val = jset(jset(res_val, "card", mono_settings.jstr(card))?, "video", mono_settings.jstr(v))? },
+                            .Err(e) => { let m = "запись не готова: ${e.message}"; if mono_kit.json_str(stage_run, "status") != .Some("failed") { stage_run = set_st_why(stage_run, "unverified", m)? }; if mono_kit.json_str(res_val, "status") != .Some("failed") { res_val = set_st_why(res_val, "unverified", m)? } },
+                        }
+                    }
+                } else if card_opt is .Some(card) { res_val = jset(res_val, "card", mono_settings.jstr(card))? }
+                let sc_stage_s = match sc_opt { .Some(s) => s.stage.clone(), .None => "" }
+                let sc_cont_s: Option<str> = match sc_opt { .Some(s) => mono_kit.json_str(s.raw, "continuation"), .None => .None }
+                let is_anc = match run_req_opt { .Some(rr) => jlist(mono_settings.get_path(rr, "scenario.expectedReplies") ?? mono_settings.empty_list()).any(|r| anchored(r)), .None => false }
+                let pr_ps = mono_settings.js_obj_entries(res_val)
+                pr_ps.push(("runStatus", og(stage_run, "status"))); pr_ps.push(("stage", mono_settings.jstr(sc_stage_s))); pr_ps.push(("continuation", mono_settings.jopt_str(sc_cont_s))); pr_ps.push(("anchored", mono_settings.jbool(is_anc)))
+                prev_res = .Some(jobj(pr_ps)); sessions.push((sc_stage_s, mono_settings.obj_get(res_val, "session"), sc_cont_s))
+                results.push(jobj([("durationMs", jnum((std.sys.Clock.now() - stage_start_ns) / 1_000_000u64)), ("monotestTasks", std.json.Value.Null), ("unit", mono_settings.jstr(uid)), ("scenario", mono_settings.jstr(key)), ("host", mono_settings.jstr(host)), ("status", og(res_val, "status")), ("outputDir", mono_settings.jstr(step_out)), ("result", res_val.clone())]))
+                let cand_files: Vec<str> = ["$step_out-request.json", "$step_out-project.json"]
+                if !ev_p.is_empty() { cand_files.push(ev_p.clone()) }
+                if mono_kit.json_str(res_val, "video") is .Some(vp) { if !vp.is_empty() { cand_files.push(vp) } }
+                let hashed: Vec<std.json.Value> = []; for cf in cand_files { if mono_kit.exists_follow(cf) { hashed.push(jstrs([cf.clone(), mono_kit.sha256_file(cf)?])) } }
+                let keep_old = match prior { .Some(_) => mono_kit.json_str(res_val, "status") == .Some("failed"), .None => false }
+                if keep_old { if prior is .Some(po) { checkpoints.push(po) } }
+                else {
+                    let rev_ev_v = if !ev_p.is_empty() { mono_settings.jstr(ev_p) } else { match prior { .Some(po) => og(po, "reviewEvidence"), .None => std.json.Value.Null } }
+                    checkpoints.push(jobj([("unit", mono_settings.jstr(uid)), ("scenario", mono_settings.jstr(key)), ("host", mono_settings.jstr(host)), ("run", stage_run), ("runRequest", run_req_opt ?? std.json.Value.Null), ("project", opt_val_or(opt_val_or(observed_proj, project), seed_proj) ?? std.json.Value.Null), ("reviewEvidence", rev_ev_v), ("records", og(res_val, "records")), ("files", mono_settings.json_list(move hashed))]))
+                }
+                save_suite_state(state_file, req_digest, saved_rev, resume, saved_started, checkpoints, saved_results, export_leftovers)?
+                if mono_kit.json_str(res_val, "status") == .Some("failed") || (is_anc && !stage_ready(prev_res)) { break }
+            }
+        }
+    }
+    let items: Vec<std.json.Value> = []
+    for exp in sel_exp {
+        let actual = results.find(|r| mono_kit.json_str(r, "unit") == mono_kit.json_str(exp, "unit") && mono_kit.json_str(r, "scenario") == mono_kit.json_str(exp, "scenario") && mono_kit.json_str(r, "host") == mono_kit.json_str(exp, "host"))
+        let (st, ev) = (match actual { .Some(a) => mono_kit.json_str(a, "status") ?? "unverified", .None => "unverified" }, match actual { .Some(a) => mono_kit.json_str(a, "outputDir") ?? "previous chain stage failed", .None => "previous chain stage failed" })
+        let ps = mono_settings.js_obj_entries(exp); ps.push(("status", mono_settings.jstr(st))); ps.push(("evidence", mono_settings.jstr(ev)))
+        if st != "passed" { ps.push(("reason", mono_settings.jstr(match actual { .Some(a) => mono_settings.path_str(a, "result.reason") ?? mono_settings.path_str(a, "result.records.reason") ?? "Предыдущий этап не прошёл полную проверку; этот этап не запускался", .None => "Предыдущий этап не прошёл полную проверку; этот этап не запускался" }))) }
+        items.push(jobj(ps))
+    }
+    let suite_st = if items.any(|i| mono_kit.json_str(i, "status") == .Some("failed")) { "failed" } else if items.any(|i| mono_kit.json_str(i, "status") != .Some("passed")) { "unverified" } else { "passed" }
+    let final_res = jobj([("status", mono_settings.jstr(suite_st)), ("startedAt", mono_settings.jstr(started_at)), ("finishedAt", mono_settings.jstr(std.time.format_rfc3339(std.sys.Clock.wall()))), ("durationMs", jnum((std.sys.Clock.now() - suite_start_ns) / 1_000_000u64)), ("monotestTasks", std.json.Value.Null), ("items", mono_settings.json_list(move items)), ("results", mono_settings.json_list(move results)), ("exportLeftovers", jstrs(export_leftovers)), ("boundary", mono_settings.jstr("mechanical driver results; fresh records verified separately for every host; conversation rubric remains required before a QA certificate"))])
+    if release { write_exclusive_text(std.path.join_in(.Posix, out_dir, if resume { "release-report-${saved_rev + 1u64}.md" } else { "release-report.md" }), "${release_report(final_res)?}\n")? }
+    write_exclusive_json(std.path.join_in(.Posix, out_dir, result_name), final_res)?
+    final_res
+}

@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -64,4 +65,12 @@ int32_t mono_posix_set_cloexec(int32_t fd, int32_t enabled) {
         return -1;
     }
     return 0;
+}
+
+int32_t mono_posix_kill_group(uint32_t pgid, int32_t sig) {
+    if (pgid == 0 || pgid > (uint32_t)INT32_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    return kill(-(pid_t)pgid, sig) == 0 ? 0 : -1;
 }

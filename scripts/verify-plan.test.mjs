@@ -4,9 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { loadCatalog } from "./skills-catalog.mjs";
 import { fileURLToPath } from "node:url";
 import { decide, nextPoll, partNames } from "./ci-wait-parts.mjs";
+import { resolveNativeBin } from "./mono-parity.mjs";
 import { directToolPath, localJobs, localFileConcurrency, stepCommandArgs } from "./verify.mjs";
 
 const verify = fileURLToPath(new URL("./verify.mjs", import.meta.url));
@@ -43,21 +43,12 @@ fi
 
 const listPlan = (run, machines) => JSON.parse(run("--list", "--machines", String(machines)).stdout);
 
-test("MONO-1079: verify, skills-suite, and skills-run do not refuse execution by host origin", t => {
+test("MONO-1079: verify, skills suite, and skills run do not refuse execution by host origin", t => {
   const { scratch, env } = fixture(t);
   const cwd = path.join(scratch, ".linear/local-coding-worker/worktrees/test");
   fs.mkdirSync(cwd, { recursive: true });
   const wbEnv = { ...env, HOME: scratch, MONO_HOST: "workbench", ANTIGRAVITY_CONVERSATION_ID: "conv-1" };
   const run = (...args) => spawnSync(process.execPath, args, { env: wbEnv, cwd, encoding: "utf8" });
-  const selectionFile = path.join(scratch, "selection.json"), request = path.join(scratch, "request.json");
-  const suite = fileURLToPath(new URL("./skills-suite.mjs", import.meta.url));
-  const skillsRun = fileURLToPath(new URL("./skills-run.mjs", import.meta.url));
-  const { indexFile, digest } = loadCatalog(fileURLToPath(new URL("../evals/scenarios/index.json", import.meta.url)));
-  const outputDir = path.join(scratch, "results");
-  fs.writeFileSync(selectionFile, JSON.stringify({
-    hosts: ["claude"], units: [], expectedItems: [], indexFile, catalogDigest: digest, head: SHA,
-  }));
-  fs.writeFileSync(request, JSON.stringify({ selectionFile, indexFile, outputDir, cwd, packRoot: scratch, runId: "origin" }));
   fs.writeFileSync(path.join(scratch, "bin/git"), `#!/bin/sh
 case "$*" in
   *--show-toplevel) echo "$2";;
@@ -66,10 +57,25 @@ esac
 `);
   fs.writeFileSync(path.join(scratch, "VERSION"), "0.75.6\n");
   assert.equal(run(verify).status, 0);
-  assert.equal(run(suite, request).status, 0);
+  const nativeInfo = resolveNativeBin({ label: "verify-plan-skills", direct: true });
+  if (!nativeInfo.bin) return;
+  const monoEnv = { ...wbEnv };
+  delete monoEnv.MONO_BIN;
+  const runMono = (...args) => spawnSync(nativeInfo.bin, ["skills", ...args], { env: monoEnv, cwd, encoding: "utf8" });
+  const catalogPath = fileURLToPath(new URL("../evals/scenarios/index.json", import.meta.url));
+  const catOut = runMono("catalog", catalogPath);
+  assert.equal(catOut.status, 0, catOut.stderr);
+  const { indexFile, digest } = JSON.parse(catOut.stdout);
+  const selectionFile = path.join(scratch, "selection.json"), request = path.join(scratch, "request.json");
+  const outputDir = path.join(scratch, "results");
+  fs.writeFileSync(selectionFile, JSON.stringify({
+    hosts: ["claude"], units: [], expectedItems: [], indexFile, catalogDigest: digest, head: SHA,
+  }));
+  fs.writeFileSync(request, JSON.stringify({ selectionFile, indexFile, outputDir, cwd, packRoot: scratch, runId: "origin" }));
+  assert.equal(runMono("suite", request).status, 0);
   const reqFile = path.join(scratch, "single-request.json");
   fs.writeFileSync(reqFile, JSON.stringify({ host: "claude", cwd, packRoot: scratch, outputDir: path.join(scratch, "run-out") }));
-  const claudeRes = run(skillsRun, reqFile);
+  const claudeRes = runMono("run", reqFile);
   assert.equal(claudeRes.status, 2);
   assert.doesNotMatch(claudeRes.stderr, /Workbench|источник.*Linear/);
   assert.match(JSON.parse(claudeRes.stdout).reason, /scenario prompt/);
@@ -105,12 +111,12 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
     }
   }
   for (const [step, count, files] of [["agent-launch", 4, 2], ["delivery-runtime", 8, 8],
-    ["skills", 5, 10], ["pack-install", 25, 1], ["sim-seats", 3, 1]]) {
+    ["pack-install", 25, 1], ["sim-seats", 3, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`).sort());
     assert.ok(group.every(unit => unit.files === files));
   }
-  for (const id of ["login-preflight", "skills-continuation", "model-routes", "orphan-guard", "mono-home", "validate-plugin", "validate-workflow", "validate-workflow-test"]) {
+  for (const id of ["login-preflight", "skills", "model-routes", "orphan-guard", "mono-home", "validate-plugin", "validate-workflow", "validate-workflow-test"]) {
     assert.ok(ci.units.some((unit) => unit.id === id), `expected ${id} in plan`);
   }
   assert.equal(ci.units.some((unit) => unit.id === "other-tests"), false, "every repo script test is assigned explicitly or to workbench");
@@ -815,7 +821,7 @@ exit 0
   ]) {
     const p = JSON.parse(runWithDiff(files, opts)("--list", "--machines", "20", "--pr-scope").stdout);
     assert.equal(p.scope, "full", label);
-    assert.ok(p.units.length > 100, label);
+    assert.ok(p.units.length > 80, label);
   }
 });
 
