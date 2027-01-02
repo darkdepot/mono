@@ -7,14 +7,40 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const MONO_LAUNCHER = path.join(REPO_ROOT, 'bin', 'mono');
+
+function realHome() {
+  try { return os.userInfo().homedir || os.homedir(); }
+  catch { return os.homedir(); }
+}
 
 export function findBlood() {
-  const candidates = ['blood', process.env.HOME ? path.join(process.env.HOME, '.blood', 'bin', 'blood') : null].filter(Boolean);
+  const homes = [...new Set([process.env.HOME, realHome()].filter(Boolean))];
+  const candidates = ['blood', ...homes.map(h => path.join(h, '.blood', 'bin', 'blood'))];
   for (const cmd of candidates) {
     const res = spawnSync(cmd, ['--version'], { encoding: 'utf8' });
     if (!res.error && res.status === 0) return cmd;
   }
   return null;
+}
+
+let warmedLauncher = false;
+export function monoLauncherEnv(env = process.env) {
+  if (env.MONO_BIN || process.env.MONO_BIN) {
+    return { ...env, MONO_BIN: env.MONO_BIN || process.env.MONO_BIN };
+  }
+  const blood = findBlood();
+  const extraPath = blood ? `${path.dirname(blood)}${path.delimiter}` : '';
+  const out = {
+    ...env,
+    XDG_CACHE_HOME: env.XDG_CACHE_HOME || process.env.XDG_CACHE_HOME || path.join(realHome(), '.cache'),
+    PATH: `${extraPath}${env.PATH ?? process.env.PATH ?? ''}`,
+  };
+  if (blood && !warmedLauncher) {
+    warmedLauncher = true;
+    spawnSync(MONO_LAUNCHER, ['--version'], { cwd: REPO_ROOT, env: out, encoding: 'utf8' });
+  }
+  return out;
 }
 
 let cachedNativeEnv = null;

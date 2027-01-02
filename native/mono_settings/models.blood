@@ -252,7 +252,7 @@ pub fn role_scope(config: std.json.Value, role: str, models_defs: std.json.Value
     mono_kit.json_set_field(config.clone(), "models", mono_kit.json_set_field(move models_obj, "roles", scoped.finish())?)?
 }
 
-priv fn val_str(v: std.json.Value) -> str {
+pub fn val_str(v: std.json.Value) -> str {
     match v {
         std.json.Value.Str { value } => value.clone(),
         std.json.Value.Null => "null",
