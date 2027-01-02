@@ -206,6 +206,7 @@ pub fn update_json_file_cas_with_hook(
     before_commit: || fails E,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { mono_kit.CmdError, E } {
     let target = resolve_write_target(path)?
+    let target_os = std.path.OsPath.from_str(target)
     let is_link = match mono_kit.lstat_opt(path) { .Some(st) => st.kind == std.sys.FileKind.Symlink, .None => false }
     for attempt in 0u64..JSON_CAS_MAX_ATTEMPTS {
         let (before, raw_bytes) = read_file_stamp(target)?
@@ -217,15 +218,14 @@ pub fn update_json_file_cas_with_hook(
         } else { std.json.object().finish() }
 
         let next_opt = transform(before.existed, doc)?
-        before_commit()?
-
-        let (mid, _) = read_file_stamp(target)?
-        if mid != before {
-            if attempt + 1u64 < JSON_CAS_MAX_ATTEMPTS { std.sys.Clock.sleep(std.time.millis(15i64)) }
-            continue
-        }
         match move next_opt {
             .None => {
+                before_commit()?
+                let (pre_rm, _) = read_file_stamp(target)?
+                if pre_rm != before {
+                    if attempt + 1u64 < JSON_CAS_MAX_ATTEMPTS { std.sys.Clock.sleep(std.time.millis(15i64)) }
+                    continue
+                }
                 if !is_link { mono_kit.remove_file_if_exists(target)? }
                 return
             },
@@ -234,25 +234,29 @@ pub fn update_json_file_cas_with_hook(
                     .Some(st) => if st.mode != 0u16 { (st.mode & 511u16).to_u32() } else { mono_kit.MODE_FILE_PUBLIC },
                     .None => mono_kit.MODE_FILE_PUBLIC,
                 }
-                if (try std.path.parent_in(.Posix, target)) is .Ok(parent) {
-                    if !parent.is_empty() && parent != "." { mono_kit.durable_dir(parent)? }
+                let parent_opt: Option<str> = match (try std.path.parent_in(.Posix, target)) {
+                    .Ok(p) => if !p.is_empty() && p != "." { mono_kit.durable_dir(p)?; .Some(move p) } else { .None },
+                    .Err(_) => .None,
                 }
+                // Order: write temp file next to target + fsync -> final lstat+content check -> immediate rename.
                 let af = std.sys.AtomicFile.create(target, mode) catch { e => fail mono_kit.io_err(e) }
                 let wrote = try af.write_all(std.bytes.of_str(mono_kit.format_json_pretty(new_doc)))
                 if wrote is .Err(e) { af.abort(); fail mono_kit.io_err(e) }
-                let pre_res = try read_file_stamp(target)
-                match move pre_res {
-                    .Err(e) => { af.abort(); fail e },
-                    .Ok((pre_commit, _)) => {
-                        if pre_commit != before {
-                            af.abort()
-                            if attempt + 1u64 < JSON_CAS_MAX_ATTEMPTS { std.sys.Clock.sleep(std.time.millis(15i64)) }
-                            continue
-                        }
-                        af.commit_durable(std.os.SyncMode.Ordered) catch { e => fail mono_kit.io_err(e) }
-                        return
-                    },
+                let (tmp_os, tmp_fd) = af.into_parts()
+                errdefer { let _ = try std.sys.Fs.remove_os(tmp_os) }
+                let synced = try std.sys.Fs.sync(tmp_fd, std.os.SyncMode.Ordered)
+                std.sys.Fs.close_quiet(move tmp_fd)
+                if synced is .Err(e) { fail mono_kit.io_err(e) }
+                before_commit()?
+                let (pre_commit, _) = read_file_stamp(target)?
+                if pre_commit != before {
+                    let _ = try std.sys.Fs.remove_os(tmp_os)
+                    if attempt + 1u64 < JSON_CAS_MAX_ATTEMPTS { std.sys.Clock.sleep(std.time.millis(15i64)) }
+                    continue
                 }
+                std.sys.Fs.rename_os(tmp_os, target_os) catch { e => fail mono_kit.io_err(e) }
+                if parent_opt is .Some(p) { let _ = try mono_kit.sync_dir(p) }
+                return
             },
         }
     }
@@ -492,16 +496,36 @@ priv fn snapshot_claude_profile(place: str, releases_root: str) -> ClaudeProfile
 
 priv fn measure_claude_outcome(place: str, ctx: PlaceContext) -> PlaceOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
     let expected_tag = "v${ctx.version}"
-    let pins_ok = check_pin_matches(settings_file_path(place), true, expected_tag)
-        && check_pin_matches(known_file_path(place), false, expected_tag)
+    let settings_ok = check_pin_matches(settings_file_path(place), true, expected_tag)
+    let known_ok = check_pin_matches(known_file_path(place), false, expected_tag)
+    let pins_ok = settings_ok && known_ok
     let track: Option<ChildTrack> = .Some(install_child_track(ctx.releases_root, ctx.version, "verify"))
     match read_user_installed(place, track) {
         .Some(ent) => {
             let actual = if !ent.disk_version.is_empty() { ent.disk_version.clone() } else { ent.version.clone() }
             let ver_ok = ent.version == ctx.version && ent.disk_version == ctx.version && ent.install_path.starts_with("/")
-            PlaceOutcome { kind: "claude", place: place.clone(), expected: ctx.version.clone(), actual, verified: pins_ok && ver_ok, warning: .None }
+            let verified = pins_ok && ver_ok
+            let detail: Option<str> = if verified {
+                .None
+            } else {
+                let issues: Vec<str> = []
+                if !ver_ok {
+                    if ent.version != ent.disk_version {
+                        issues.push("версия в реестре '${ent.version}', в VERSION '${ent.disk_version}' (ожидалась ${ctx.version})")
+                    } else {
+                        issues.push("ожидалась версия ${ctx.version}, видно '$actual'")
+                    }
+                }
+                if !settings_ok { issues.push("тег в settings.json не соответствует $expected_tag") }
+                if !known_ok { issues.push("тег в plugins/known_marketplaces.json не соответствует $expected_tag") }
+                .Some(std.text.join(issues, ", "))
+            }
+            PlaceOutcome { kind: "claude", place: place.clone(), expected: ctx.version.clone(), actual, verified, warning: .None, detail }
         },
-        .None => PlaceOutcome { kind: "claude", place: place.clone(), expected: ctx.version.clone(), actual: "", verified: false, warning: .None },
+        .None => PlaceOutcome {
+            kind: "claude", place: place.clone(), expected: ctx.version.clone(), actual: "", verified: false, warning: .None,
+            detail: .Some("плагин $CLAUDE_PLUGIN_ID не найден в профиле (ожидалась ${ctx.version})"),
+        },
     }
 }
 
@@ -567,7 +591,8 @@ priv fn rollback_claude_profile(snap: ClaudeProfileSnap) needs { std.sys.Fs, std
                     .Some(ent) => if !ent.disk_version.is_empty() { ent.disk_version } else { ent.version },
                     .None => "не установлен",
                 }
-                fail mono_kit.err("профиль ${snap.place} не вернулся на $pv (осталась версия '$rem'); проверьте профиль и выполните `mono install $pv`")
+                let recovery = if is_legacy_version_le_0_114(pv) { "mono rollback --version $pv" } else { "mono install $pv" }
+                fail mono_kit.err("профиль ${snap.place} не вернулся на $pv (осталась версия '$rem'); проверьте профиль и выполните `$recovery`")
             }
         }
     } else if after is .Some(ent) {

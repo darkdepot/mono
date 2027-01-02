@@ -606,7 +606,8 @@ test "review blockers 1-5: lingering child blocks retry, revert verifies version
             let j_b2 = mono_kit.parse_json(last_stdout_line(std.sys.Stdio.Capture.stdout_text()?))?
             assert mono_kit.json_str(j_b2, "outcome") == .Some("stopped")
             let r_b2 = mono_kit.json_str(j_b2, "reason") ?? ""
-            assert r_b2.contains(".claude") && r_b2.contains("0.115.0") && r_b2.contains("0.113.1")
+            assert r_b2.contains(".claude") && r_b2.contains("0.115.0") && r_b2.contains("mono rollback --version 0.113.1")
+            assert !r_b2.contains("mono install 0.113.1")
             // Blocker 3: concurrent edits in settings.json AND inside mono-marketplace preserved on revert!
             let st_b3 = mono_kit.read_text(real_settings)?
             assert st_b3.contains("\"openChatSetting\": \"saved-by-claude\"")
@@ -655,44 +656,120 @@ test "review blockers 1-5: lingering child blocks retry, revert verifies version
     }
 }
 
-test "blocker 3 CAS retry preserves concurrent file change between read and commit and stops after max attempts" {
+test "blocker 3 CAS retry preserves concurrent file change after temp file exists for settings.json and known_marketplaces.json, and stops after max attempts" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("mono-claude-cas-")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let target = dir.join("settings.json")?
-        mono_kit.write_atomic_text(target, "{\n  \"initial\": 1\n}\n", 420u32, false)?
+        std.sys.Fs.make_dir_all(dir.join("plugins")?)?
 
-        // Case A: concurrent edit happens once between read and commit -> CAS retries, preserves concurrent key, and applies our key
-        let hits = 0u64
-        update_json_file_cas_with_hook(
-            target,
-            |_, doc| {
-                .Some(mono_kit.json_set_field(doc.clone(), "ours", std.json.Value.Str { value: "v0.115.0" })?)
-            },
-            || {
-                hits = hits + 1u64
-                if hits == 1u64 {
-                    mono_kit.write_atomic_text(target, "{\n  \"initial\": 1,\n  \"concurrent\": \"from-claude\"\n}\n", 420u32, false)?
-                }
-            },
-        )?
-        assert hits == 2u64
-        let after = mono_kit.read_text(target)?
-        assert after.contains("\"concurrent\": \"from-claude\"") && after.contains("\"ours\": \"v0.115.0\"")
+        for rel in ["settings.json", "plugins/known_marketplaces.json"] {
+            let target = dir.join(rel)?
+            let parent = std.path.parent_in(.Posix, target)?
+            mono_kit.write_atomic_text(target, "{\n  \"initial\": 1\n}\n", 420u32, false)?
 
-        // Case B: continuous concurrent writes on every attempt -> stops with error naming the file path
+            // Concurrent edit arrives AFTER temp file is written & fsynced, right before final check + rename
+            let hits = 0u64
+            let saw_tmp = false
+            update_json_file_cas_with_hook(
+                target,
+                |_, doc| {
+                    .Some(mono_kit.json_set_field(doc.clone(), "ours", std.json.Value.Str { value: "v0.115.0" })?)
+                },
+                || {
+                    hits = hits + 1u64
+                    if hits == 1u64 {
+                        let entries = std.sys.Fs.list(parent) catch { e => fail mono_kit.io_err(e) }
+                        if entries.len() >= 2u64 { saw_tmp = true }
+                        mono_kit.write_atomic_text(target, "{\n  \"initial\": 1,\n  \"concurrent\": \"from-claude\"\n}\n", 420u32, false)?
+                    }
+                },
+            )?
+            assert hits == 2u64 && saw_tmp
+            let after = mono_kit.read_text(target)?
+            assert after.contains("\"concurrent\": \"from-claude\"") && after.contains("\"ours\": \"v0.115.0\"")
+            // No leftover temp files remain next to target
+            let final_entries = std.sys.Fs.list(parent)?
+            for e in final_entries {
+                assert !e.name.starts_with(".")
+            }
+        }
+
+        // Continuous concurrent writes on every attempt -> stops with error naming the file path
+        let target_s = dir.join("settings.json")?
         let seq = 0u64
         let res = try update_json_file_cas_with_hook(
-            target,
+            target_s,
             |_, doc| { .Some(mono_kit.json_set_field(doc.clone(), "ours", std.json.Value.Str { value: "v0.116.0" })?) },
             || {
                 seq = seq + 1u64
-                mono_kit.write_atomic_text(target, "{\n  \"seq\": $seq\n}\n", 420u32, false)?
+                mono_kit.write_atomic_text(target_s, "{\n  \"seq\": $seq\n}\n", 420u32, false)?
             },
         )
         match res {
             .Ok(_) => assert false,
             .Err(mono_kit.CmdError { message, .. }) => assert message.contains("settings.json") && seq == 5u64,
+        }
+    }
+}
+
+test "review round 2: empty procStart child record is ignored and tag-only mismatch names the mismatched file" {
+    provide { std.sys.Host, mono_posix.LivePosixOps } {
+        let dir = std.r#test.TempDir.with_prefix("mono-claude-r2-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let home = dir.join("home")?
+        let fake_bin = dir.join("fake-bin")?
+        let mirror = dir.join("mirror")?
+        assert_in_temp_inst(root, home)
+
+        std.sys.Fs.make_dir_all(fake_bin)?
+        link_sh_tools(fake_bin)?
+        link_host_tool(fake_bin, "ps")?
+        write_fake_git(fake_bin)?
+        write_fake_claude(fake_bin)?
+
+        let c1 = "1111111111111111111111111111111111111111"
+        build_fixture_release(mirror, "0.115.0", c1, "# v115\n")?
+
+        let prof = "$home/.claude"
+        seed_claude_profile(prof, "0.115.0")?
+        let releases = "$home/.mono/releases"
+        std.sys.Fs.make_dir_all(releases)?
+
+        // Invalid .install-child.json with empty procStart and live PID must NOT block install
+        let self_pid = std.sys.Process.pid()
+        let boot = match mono_kit.current_boot_uuid() { .Some(u) => std.json.encode(u), .None => "null" }
+        mono_kit.write_atomic_text(
+            "$releases/.install-child.json",
+            "{\"pid\":$self_pid,\"procStart\":\"\",\"bootUuid\":$boot,\"version\":\"0.115.0\",\"action\":\"install\"}\n",
+            384u32,
+            false,
+        )?
+
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("PATH", fake_bin)
+            std.sys.Env.Test.set("MONO_VERSION", "0.115.0")
+            std.sys.Env.Test.set("MONO_RELEASE_BASE_URL", "file://$mirror")
+            assert run_install([]) == 0u8
+            assert !mono_kit.exists_follow("$releases/.install-child.json")
+
+            // Tag-only mismatch: plugin is at 0.115.0, but settings.json ref is v0.114.0 -> message explains tag mismatch
+            mono_kit.write_atomic_text(
+                "$prof/settings.json",
+                "{\n  \"extraKnownMarketplaces\": {\n    \"mono-marketplace\": {\n      \"source\": {\"source\": \"github\", \"repo\": \"darkdepot/mono\", \"ref\": \"v0.114.0\"},\n      \"autoUpdate\": false\n    }\n  }\n}\n",
+                420u32,
+                false,
+            )?
+            let ctx = PlaceContext {
+                home: home.clone(), mono_home: "$home/.mono", releases_root: releases.clone(),
+                pointer_path: "$releases/current.json", pack_root: "$releases/$c1",
+                version: "0.115.0", commit: c1.clone(), is_legacy_target: false, codex_home_override: .None,
+            }
+            let v = claude_verify(PlaceTarget { kind: "claude", place: prof.clone() }, ctx)
+            assert !v.verified && v.actual == "0.115.0"
+            let desc = describe_unverified_place(v)
+            assert desc.contains("settings.json") && desc.contains("v0.115.0") && !desc.contains("ожидалась 0.115.0, видно '0.115.0'")
         }
     }
 }

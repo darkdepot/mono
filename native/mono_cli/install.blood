@@ -25,7 +25,7 @@ priv const MODE_EXEC: u32 = 493u32
 pub struct PlaceTarget { pub kind: str, pub place: str }
 
 @derive(std.Eq, std.Show)
-pub struct PlaceOutcome { pub kind: str, pub place: str, pub expected: str, pub actual: str, pub verified: bool, pub warning: Option<str> = .None }
+pub struct PlaceOutcome { pub kind: str, pub place: str, pub expected: str, pub actual: str, pub verified: bool, pub warning: Option<str> = .None, pub detail: Option<str> = .None }
 
 @derive(std.Eq, std.Show)
 pub struct PlaceContext {
@@ -196,18 +196,26 @@ pub fn install_child_track(releases_root: str, version: str, action: str) -> Chi
     ChildTrack { path: std.path.join_in(.Posix, releases_root, INSTALL_CHILD_FILE), version: version.clone(), action: action.clone() }
 }
 
-pub fn probe_pid_lstart(pid: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn probe_pid_lstart(pid: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if pid == 0u64 { return .None }
     let ps_bin = if mono_kit.is_file_follow("/bin/ps") { "/bin/ps" }
         else if mono_kit.is_file_follow("/usr/bin/ps") { "/usr/bin/ps" }
         else { match find_executable_in_path("ps") { .Some(p) => p, .None => return .None } }
     let env = mono_kit.env_with_overrides([("LC_TIME", "C"), ("TZ", "UTC")], ["LC_ALL"])
-    let out = mono_kit.run_cmd(ps_bin, ["-p", "$pid", "-o", "lstart="], mono_kit.RunOptions { env: .Some(move env), timeout_ms: 10_000u64 }) catch {
-        mono_kit.CmdError { .. } => return .None,
+    for attempt in 0u64..3u64 {
+        let out = mono_kit.run_cmd(ps_bin, ["-p", "$pid", "-o", "lstart="], mono_kit.RunOptions { env: .Some(env.clone()), timeout_ms: 10_000u64 }) catch {
+            mono_kit.CmdError { .. } => {
+                if attempt < 2u64 && is_pid_alive(pid) { std.sys.Clock.sleep(std.time.millis(10i64)); continue }
+                return .None
+            },
+        }
+        if !out.timed_out && out.exit_code == .Some(0u8) {
+            let line = out.stdout.trim()
+            if !line.is_empty() { return .Some(move line) }
+        }
+        if attempt < 2u64 && is_pid_alive(pid) { std.sys.Clock.sleep(std.time.millis(10i64)) } else { break }
     }
-    if out.timed_out || out.exit_code != .Some(0u8) { return .None }
-    let line = out.stdout.trim()
-    if line.is_empty() { .None } else { .Some(move line) }
+    .None
 }
 
 pub fn run_cmd_interruptible(
@@ -232,11 +240,15 @@ pub fn run_cmd_interruptible(
     let track_path = match track {
         .Some(tr) => {
             let cpid = child.pid().to_u64()
-            let lstart = probe_pid_lstart(cpid) ?? ""
-            let bu = match mono_kit.current_boot_uuid() { .Some(u) => std.json.encode(u), .None => "null" }
-            let payload = "{\"pid\":$cpid,\"procStart\":${std.json.encode(lstart)},\"bootUuid\":$bu,\"version\":${std.json.encode(tr.version)},\"action\":${std.json.encode(tr.action)}}\n"
-            let _ = try mono_kit.write_atomic_text(tr.path, payload, mono_kit.MODE_FILE_PRIVATE, false)
-            tr.path.clone()
+            match probe_pid_lstart(cpid) {
+                .Some(lstart) => {
+                    let bu = match mono_kit.current_boot_uuid() { .Some(u) => std.json.encode(u), .None => "null" }
+                    let payload = "{\"pid\":$cpid,\"procStart\":${std.json.encode(lstart)},\"bootUuid\":$bu,\"version\":${std.json.encode(tr.version)},\"action\":${std.json.encode(tr.action)}}\n"
+                    let _ = try mono_kit.write_atomic_text(tr.path, payload, mono_kit.MODE_FILE_PRIVATE, false)
+                    tr.path.clone()
+                },
+                .None => "",
+            }
         },
         .None => "",
     }
@@ -456,18 +468,22 @@ pub fn InstallFlock.release(move g: InstallFlock) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move fd)
 }
 
-priv fn check_lingering_install_child(releases_root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { mono_kit.CmdError } {
+priv fn check_lingering_install_child(releases_root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
     let child_file = std.path.join_in(.Posix, releases_root, INSTALL_CHILD_FILE)
     let .Some(v) = read_regular_json_opt(child_file) else { return }
     let cpid = mono_kit.json_u64(v, "pid") ?? 0u64
-    let cstart = mono_kit.json_str(v, "procStart") ?? ""
+    let cstart = (mono_kit.json_str(v, "procStart") ?? "").trim()
     let cboot = mono_kit.json_str(v, "bootUuid")
     let cver = mono_kit.json_str(v, "version") ?? "неизвестная"
     let cact = mono_kit.json_str(v, "action") ?? "install"
+    // A record without procStart is invalid and must never hold up a retry.
+    if cstart.is_empty() {
+        let _ = try mono_kit.remove_file_if_exists(child_file)
+        return
+    }
     let same_boot = match (cboot, mono_kit.current_boot_uuid()) { (.Some(a), .Some(b)) => a == b, _ => true }
     if same_boot && cpid > 0u64 && is_pid_alive(cpid) {
-        let live_start = probe_pid_lstart(cpid)
-        if cstart.is_empty() || live_start == .Some(cstart) {
+        if probe_pid_lstart(cpid) == .Some(cstart) {
             let word = if cact == "rollback" { "предыдущий откат" } else { "предыдущая установка" }
             fail mono_kit.err("$word Mono $cver ещё заканчивается (дочерний процесс PID $cpid ещё работает); дождитесь завершения")
         }
@@ -475,21 +491,20 @@ priv fn check_lingering_install_child(releases_root: str) needs { std.sys.Fs, st
     let _ = try mono_kit.remove_file_if_exists(child_file)
 }
 
-pub fn try_acquire_install_flock(releases_root: str, version: str, action: str) -> InstallFlock needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, mono_posix.PosixOps } fails { mono_kit.CmdError } {
+pub fn try_acquire_install_flock(releases_root: str, version: str, action: str) -> InstallFlock needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { mono_kit.CmdError } {
     mono_kit.durable_dir(releases_root)?
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join_in(.Posix, releases_root, INSTALL_LOCK_FILE)), std.sys.OpenHow.ReadWriteCreate, mono_kit.MODE_FILE_PRIVATE) catch { e => fail mono_kit.io_err(e) }
     match (try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)) {
         .Ok(_) => (),
         .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
-            let (ver, pid_num, pid, act) = ("неизвестная", 0u64, "?", "install")
+            let (ver, pid, act) = ("неизвестная", "?", "install")
             for attempt in 0u64..20u64 {
                 let buf = std.bytes.Bytes.new()
                 let _ = try std.sys.Fs.read_at(fd, 0u64, 4096u64, mut buf)
                 if (try buf.to_str()) is .Ok(raw) {
                     if (try std.json.Value.parse(raw.trim())) is .Ok(v) {
                         ver = mono_kit.json_str(v, "version") ?? "неизвестная"
-                        pid_num = mono_kit.json_u64(v, "pid") ?? 0u64
-                        pid = if pid_num > 0u64 { "$pid_num" } else { "?" }
+                        pid = match mono_kit.json_u64(v, "pid") { .Some(p) => "$p", .None => "?" }
                         act = mono_kit.json_str(v, "action") ?? "install"
                         break
                     }
@@ -497,10 +512,6 @@ pub fn try_acquire_install_flock(releases_root: str, version: str, action: str) 
                 if attempt < 19u64 { std.time.sleep(std.time.millis(25i64)) }
             }
             std.sys.Fs.close_quiet(move fd)
-            if pid_num > 0u64 && !is_pid_alive(pid_num) {
-                let word = if act == "rollback" { "предыдущий откат" } else { "предыдущая установка" }
-                fail mono_kit.err("$word Mono $ver ещё заканчивается (дочерний процесс завершается); дождитесь завершения")
-            }
             fail mono_kit.err("уже идёт ${if act == "rollback" { "откат" } else { "установка" }} Mono $ver (процесс PID $pid); дождитесь завершения")
         },
         .Err(e) => { std.sys.Fs.close_quiet(move fd); fail mono_kit.io_err(e) },
@@ -510,7 +521,6 @@ pub fn try_acquire_install_flock(releases_root: str, version: str, action: str) 
         std.sys.Fs.close_quiet(move fd)
         fail ce
     }
-    let _ = try mono_posix.PosixOps.set_cloexec(fd.borrow().raw_fd(), false)
     let payload = "{\"pid\":${std.sys.Process.pid()},\"version\":${std.json.encode(version)},\"action\":${std.json.encode(action)},\"startedAt\":${std.json.encode(std.time.format_rfc3339(std.sys.Clock.wall()))}}\n"
     let wrote = try { std.sys.Fs.truncate(fd, 0u64)?; let _ = std.sys.Fs.write_at(fd, 0u64, std.bytes.of_str(payload))?; std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)? }
     if wrote is .Err(e) { let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock); std.sys.Fs.close_quiet(move fd); fail mono_kit.io_err(e) }
@@ -824,6 +834,13 @@ priv fn read_pointer_under_lock(releases_root: str) -> PointerSnap needs { std.s
     })?
 }
 
+pub fn describe_unverified_place(o: PlaceOutcome) -> str {
+    match o.detail {
+        .Some(d) => "${o.kind} (${o.place}): $d",
+        .None => "${o.kind} (${o.place}): ожидалась ${o.expected}, видно '${o.actual}'",
+    }
+}
+
 priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals, mono_posix.PosixOps } fails { mono_kit.CmdError } {
     let cmd = if is_install { "install" } else { "rollback" }
     let home = mono_kit.home_dir()?
@@ -964,13 +981,13 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
         let t = plan.targets[i]
         let pre_v = verify_pre_switch_target(t, raw_outcomes[i].clone(), ctx)
         if !pre_v.verified {
-            log_step(cmd, "проверка ${t.kind} (${t.place}) не подтвердилась (ожидалась ${pre_v.expected}, видно '${pre_v.actual}'); повторяем попытку…")
+            log_step(cmd, "проверка ${describe_unverified_place(pre_v)}; повторяем попытку…")
             match (try apply_place_target(t, ctx, mut claude_snaps)) {
                 .Ok(retry_out) => {
                     raw_outcomes[i] = retry_out
                     let re_v = verify_pre_switch_target(t, raw_outcomes[i].clone(), ctx)
                     if !re_v.verified {
-                        fail_with_revert(cmd, mono_kit.err("профиль ${t.kind} (${t.place}) не подтвердился после повторной попытки: ожидалась ${re_v.expected}, видно '${re_v.actual}'"), applied, ctx, claude_snaps)?
+                        fail_with_revert(cmd, mono_kit.err("профиль не подтвердился после повторной попытки: ${describe_unverified_place(re_v)}"), applied, ctx, claude_snaps)?
                     }
                 },
                 .Err(e) => { if e.code < 128u8 { fail_with_revert(cmd, e, applied, ctx, claude_snaps)? }; fail e },
@@ -994,7 +1011,7 @@ priv fn run_release_op(is_install: bool, args: CliArgs, raw_args: Vec<str>) -> u
     for i in 0u64..plan.targets.len() {
         let verified_out = verify_place_target(plan.targets[i], raw_outcomes[i].clone(), ctx)
         if !verified_out.verified {
-            unverified.push("${verified_out.kind} (${verified_out.place}): ожидалась ${verified_out.expected}, видно '${verified_out.actual}'")
+            unverified.push(describe_unverified_place(verified_out))
         }
         outcomes.push(move verified_out)
     }
