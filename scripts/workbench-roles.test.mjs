@@ -85,7 +85,7 @@ for (const [profile, connectors] of profileCases) test(profile + ' maps plugin r
     assert.equal(fields.has('tools'), false, id);
     assert.equal(fields.has('disallowedTools'), false, id);
     assert.equal(fields.get('hooks'), undefined, id + ' must not attach synchronous PreToolUse guard');
-    if (id === 'handoff') assert.match(body, /mono:review handoff/);
+    if (id === 'handoff') assert.match(body, /добровольное второе мнение.*mono:review/);
     if (id === 'design') assert.doesNotMatch(body, /Выбранное средство дизайна/);
     if (id === 'qa') {
       assert.match(body, /launch\.issue/);
@@ -348,10 +348,10 @@ test('MONO-1083 Handoff plugin role makes pre-write review and second voice opt-
   const work = buildWorkbenchRoles(options);
   const text = definitionParts(fs.readFileSync(work.roles.handoff.file, 'utf8')).body.replace(/\s+/g, ' ');
   assert.match(text, /добровольна при любом риске и числе задач/);
-  assert.match(text, /mono:review handoff/);
+  assert.match(text, /добровольное второе мнение.*mono:review/);
   assert.match(text, /разведчики проверяющего не заменяют/i);
   assert.doesNotMatch(text, /одна задача любого риска, включая tiny|обеих обязательных проверок|остановись до записи|без записанной причины продолжать нельзя/);
-  assert.doesNotMatch(definitionParts(fs.readFileSync(work.roles.discovery.file, 'utf8')).body, /mono:review handoff|добровольна при любом риске/);
+  assert.doesNotMatch(definitionParts(fs.readFileSync(work.roles.discovery.file, 'utf8')).body, /добровольное второе мнение.*mono:review|добровольна при любом риске/);
 });
 
 test('MONO-1083 5-task short package keeps goal, dependencies, outcome and opt-in independent check', () => {

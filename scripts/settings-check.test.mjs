@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import crypto from 'node:crypto';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults, readSettings, writeChoice, isOldShape, settingsLockFile } from './settings.mjs';
 import * as settingsCheckModule from './settings-check.mjs';
-import { settingsCheck, settingsApply, settingsChoose, settingsRefuse, readersState, rewritePlan, packVersion, REFUSALS_FILE } from './settings-check.mjs';
+import { settingsCheck, settingsApply, settingsChoose, readersState, rewritePlan, packVersion } from './settings-check.mjs';
 import { probeLoginStatus } from './login-preflight.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { latestDesignApproval } from './design-artifacts.mjs';
@@ -109,9 +109,10 @@ test('«было / станет»: only listed deprecated fields and pair record
   assert.match(result.text, /убрать записи пар моделей \(2\)/);
   assert.match(result.text, /текст в выкатка \(workflows\.deploy\) остаётся/);
   assert.match(result.text, /Обновить\?/);
-  assert.match(result.text, /apply --repo .* --consent \S+ --rewrite/);
+  assert.match(result.text, /apply --repo .* --rewrite/);
+  assert.doesNotMatch(result.text, /--consent|--branch-consent|refuse/);
   assert.equal(f.bytes(), JSON.stringify(before, null, 2) + '\n', 'check writes nothing');
-  await settingsApply({ ...f.options, consent: result.consent, rewrite: true });
+  await settingsApply({ ...f.options, rewrite: true });
   const after = f.read();
   assert.equal(isOldShape(after), false);
   for (const field of ['prerequisites', 'deployApproval']) assert.equal(Object.hasOwn(after, field), false);
@@ -128,24 +129,21 @@ test('«было / станет»: only listed deprecated fields and pair record
   assert.equal(again.text, '');
 });
 
-test('AE1: «нет» leaves the file and the models; the question does not come back before the next release', async t => {
-  const f = fixture(t), before = f.bytes();
-  const first = await settingsCheck(f.options);
-  assert.ok(rewriteOffer(first));
-  const recorded = settingsRefuse({ repo: f.repo, offers: ['rewrite'], env: f.env });
-  assert.equal(recorded.file, path.join(f.state, REFUSALS_FILE));
-  assert.equal(f.bytes(), before);
-  // A later edit in the same release does not reopen the question.
-  fs.writeFileSync(path.join(f.repo, CONFIG_FILE), before.replace('"Fixture"', '"Fixture Team"'));
-  const second = await settingsCheck(f.options);
-  assert.equal(rewriteOffer(second), undefined);
-  assert.equal(second.text, '');
-  assert.equal(readSettings({ file: path.join(f.repo, CONFIG_FILE) }).effective.models.codex['worker-default'].model, model('worker-default', 'gpt'));
-  // The next release asks again: a refusal of another release does not count.
-  const refusals = JSON.parse(fs.readFileSync(recorded.file, 'utf8'));
-  refusals[recorded.product] = { '0.0.1-older': refusals[recorded.product][recorded.version] };
-  fs.writeFileSync(recorded.file, JSON.stringify(refusals));
-  assert.ok(rewriteOffer(await settingsCheck(f.options)));
+test('MONO-1505: settings-check drops consent tokens, refuse command and refusals.json', async t => {
+  assert.equal('settingsRefuse' in settingsCheckModule, false);
+  assert.equal('REFUSALS_FILE' in settingsCheckModule, false);
+  const f = fixture(t);
+  const result = await settingsCheck(f.options);
+  assert.equal('consent' in result, false);
+  assert.equal('refused' in result, false);
+  for (const args of [
+    ['refuse', '--repo', f.repo],
+    ['apply', '--repo', f.repo, '--consent', 'tok', '--rewrite'],
+    ['apply', '--repo', f.repo, '--branch-consent', 'tok', '--greptile', 'none'],
+  ]) {
+    const out = spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-check.mjs'), ...args], { encoding: 'utf8', env: { ...process.env, ...f.env } });
+    assert.notEqual(out.status, 0, args.join(' '));
+  }
 });
 
 test('AE2: a role written with the standard model is a separate item and stays pinned without its own «да»', async t => {
@@ -154,21 +152,21 @@ test('AE2: a role written with the standard model is a separate item and stays p
   const standard = rewriteOffer(result).plan.standard.map(entry => entry.role);
   assert.deepEqual(standard, ['qa']);
   assert.match(result.text, /роли, записанные моделью, равной стандарту: .*; оставляю закреплёнными/);
-  await settingsApply({ ...f.options, consent: result.consent, rewrite: true });
+  await settingsApply({ ...f.options, rewrite: true });
   assert.equal(f.read().models.roles.qa.model, model('qa', 'claude'));
   const view = readSettings({ file: path.join(f.repo, CONFIG_FILE) });
   assert.equal(view.sources['models.codex.qa.model'], 'product');
   // With its own «да» the role follows the pack and the effective model is the same today.
-  const g = fixture(t), shown = await settingsCheck(g.options);
-  await settingsApply({ ...g.options, consent: shown.consent, rewrite: true, follow: ['qa'] });
+  const g = fixture(t);
+  await settingsApply({ ...g.options, rewrite: true, follow: ['qa'] });
   assert.equal(Object.hasOwn(g.read().models.roles.qa, 'model'), false);
   const followed = readSettings({ file: path.join(g.repo, CONFIG_FILE) });
   assert.equal(followed.sources['models.codex.qa.model'], 'pack');
   assert.equal(followed.effective.models.codex.qa.model, model('qa', 'claude'));
-  await assert.rejects(settingsApply({ ...g.options, consent: shown.consent, rewrite: true, follow: ['worker-complex'] }), /changed|изменился/);
+  await assert.rejects(settingsApply({ ...g.options, rewrite: true, follow: ['worker-complex'] }), /уже нового вида/);
 });
 
-test('MONO-1450 AE4: manual pins of older versions produce no model offers, --latest and model:ROLE refusals are removed', async t => {
+test('MONO-1450 AE4: manual pins of older versions produce no model offers and --latest is removed', async t => {
   assert.equal('legacyOffers' in settingsCheckModule, false, 'legacyOffers must be removed');
   const config = {
     schemaVersion: 1, projectName: 'Fixture Product', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' },
@@ -183,9 +181,8 @@ test('MONO-1450 AE4: manual pins of older versions produce no model offers, --la
   assert.deepEqual(result.offers, []);
   assert.equal(result.text, '');
   assert.deepEqual(result.errors, []);
-  assert.throws(() => settingsRefuse({ repo: f.repo, offers: ['model:worker-default'], env: f.env }), /--offer rewrite required/);
   const cliLatest = spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-check.mjs'), 'apply',
-    '--repo', f.repo, '--consent', result.consent, '--latest', 'worker-default'], { encoding: 'utf8', env: { ...process.env, ...f.env } });
+    '--repo', f.repo, '--latest', 'worker-default'], { encoding: 'utf8', env: { ...process.env, ...f.env } });
   assert.equal(cliLatest.status, 1);
   assert.match(cliLatest.stderr, /unknown argument --latest/);
 });
@@ -198,7 +195,7 @@ test('an installation without the full-set marker: no rewrite is offered and the
   assert.equal(offer.waiting, true);
   assert.match(result.text, /Чего дождаться:\n- установка Claude в .*: пак 0\.59\.0 читает только старый вид файла/);
   assert.doesNotMatch(result.text, /--rewrite/);
-  await assert.rejects(settingsApply({ ...f.options, consent: result.consent, rewrite: true }), error => error.code === 'WAIT');
+  await assert.rejects(settingsApply({ ...f.options, rewrite: true }), error => error.code === 'WAIT');
   assert.equal(isOldShape(f.read()), true);
 });
 
@@ -231,30 +228,24 @@ test('U10: an unfinished attempt on an older pack waits; once it landed the rewr
   assert.equal(rewriteOffer(await settingsCheck(f.options)).waiting, false);
 });
 
-test('S8: a choice written after the show stops the write; a rewrite killed between the two files is finished without losing a choice', async t => {
+test('S8: a rewrite killed between the two files is finished without losing a choice', async t => {
   const f = fixture(t);
   writeChoice(f.repo, { 'design.tool': 'wonder' });
   const shown = await settingsCheck(f.options);
   assert.match(shown.text, /перенести выборы из \.agents\/mono\.choices\.json/);
   writeChoice(f.repo, { 'qa.beforeMerge': false });
-  const before = f.bytes();
-  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, rewrite: true }), error => error.code === 'SHOW_AGAIN');
-  assert.equal(f.bytes(), before);
-  const fresh = await settingsCheck(f.options);
   // The writer died after replacing the main file: its journal and its settings lock stay, the choices file too.
   const choicesBytes = fs.readFileSync(path.join(f.repo, CHOICES_FILE));
   const output = JSON.stringify(rewritePlan(f.read(), JSON.parse(choicesBytes)).after, null, 2) + '\n';
   const digest = value => crypto.createHash('sha256').update(value).digest('hex');
   const journal = path.join(f.state, 'settings', `rewrite-${digest(path.resolve(f.repo)).slice(0, 16)}.json`);
   fs.mkdirSync(path.dirname(journal), { recursive: true });
-  fs.writeFileSync(journal, JSON.stringify({ consent: fresh.consent, repo: f.repo, output: digest(output), choices: digest(choicesBytes) }));
+  fs.writeFileSync(journal, JSON.stringify({ repo: f.repo, output: digest(output), choices: digest(choicesBytes) }));
   fs.writeFileSync(path.join(f.repo, CONFIG_FILE), output);
   const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
   fs.writeFileSync(path.join(f.repo, '.agents/mono-workflow.settings.lock'), JSON.stringify({ pid: Number(dead.stdout), lockId: 'dead-writer' }));
   assert.equal(readSettings({ file: path.join(f.repo, CONFIG_FILE) }).effective.design.tool, 'wonder');
-  // Another consent, or a main file that is not the journal's output, is never finished.
-  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, rewrite: true }), error => error.code === 'SHOW_AGAIN');
-  const resumed = await settingsApply({ ...f.options, consent: fresh.consent, rewrite: true });
+  const resumed = await settingsApply({ ...f.options, rewrite: true });
   assert.equal(resumed.resumed, true);
   assert.equal(fs.existsSync(path.join(f.repo, CHOICES_FILE)), false);
   assert.equal(fs.existsSync(journal), false);
@@ -262,35 +253,18 @@ test('S8: a choice written after the show stops the write; a rewrite killed betw
   assert.equal(after.design.tool, 'wonder');
   assert.equal(after.qa.beforeMerge, false);
   assert.equal(isOldShape(after), false);
-  // An unrelated edit after a crash is not taken for the interrupted rewrite.
-  const g = fixture(t);
-  writeChoice(g.repo, { 'design.tool': 'wonder' });
-  const shownG = await settingsCheck(g.options);
-  const edited = { ...rewritePlan(g.read(), { design: { tool: 'wonder' } }).after, linearTeam: 'Edited' };
-  fs.writeFileSync(path.join(g.repo, CONFIG_FILE), JSON.stringify(edited, null, 2) + '\n');
-  await assert.rejects(settingsApply({ ...g.options, consent: shownG.consent, rewrite: true }), error => error.code === 'SHOW_AGAIN');
-  assert.equal(fs.existsSync(path.join(g.repo, CHOICES_FILE)), true);
 });
 
 test('choices that are not an object, or simulator seats in them, are never merged away', async t => {
   const f = fixture(t);
   fs.writeFileSync(path.join(f.repo, CHOICES_FILE), JSON.stringify([{ role: 'fixture' }]));
   await assert.rejects(settingsCheck(f.options), /is not a JSON object/);
-  await assert.rejects(settingsApply({ ...f.options, consent: 'x.y.z', rewrite: true }), /is not a JSON object/);
+  await assert.rejects(settingsApply({ ...f.options, rewrite: true }), /is not a JSON object/);
   assert.equal(fs.existsSync(path.join(f.repo, CHOICES_FILE)), true);
   fs.writeFileSync(path.join(f.repo, CHOICES_FILE), JSON.stringify({ qa: { seats: 3 }, design: { tool: 'wonder' } }));
   const plan = rewritePlan(f.read(), { qa: { seats: 3 }, design: { tool: 'wonder' } });
   assert.equal(plan.after.qa, undefined, 'seats stay the main file\'s');
   assert.equal(plan.after.design.tool, 'wonder');
-});
-
-test('an unreadable refusal store offers nothing and keeps the store', async t => {
-  const f = fixture(t);
-  fs.mkdirSync(path.join(f.state, 'settings'), { recursive: true });
-  fs.writeFileSync(path.join(f.state, REFUSALS_FILE), '{ broken');
-  await assert.rejects(settingsCheck(f.options), /память отказов/);
-  assert.throws(() => settingsRefuse({ repo: f.repo, offers: ['rewrite'], env: f.env }), /память отказов/);
-  assert.equal(fs.readFileSync(path.join(f.state, REFUSALS_FILE), 'utf8'), '{ broken');
 });
 
 test('rewrite folds saved design parts into the main file without losing other part fields', async t => {
@@ -301,7 +275,7 @@ test('rewrite folds saved design parts into the main file without losing other p
   const shown = await settingsCheck(f.options);
   assert.equal(rewriteOffer(shown)?.waiting, false, shown.errors.join('\n'));
   assert.match(shown.text, /design\.parts\.web\.main/);
-  await settingsApply({ ...f.options, consent: shown.consent, rewrite: true });
+  await settingsApply({ ...f.options, rewrite: true });
   assert.equal(fs.existsSync(file), false);
   assert.deepEqual(f.read().design.parts, { web });
   assert.deepEqual(readSettings({ worktree: f.repo }).effective.design.parts, { web });
@@ -309,8 +283,7 @@ test('rewrite folds saved design parts into the main file without losing other p
 
 test('U17: a file rewritten by this release with a later design.tool figma and a Design record with tool=figma pass this release', async t => {
   const f = fixture(t);
-  const shown = await settingsCheck(f.options);
-  await settingsApply({ ...f.options, consent: shown.consent, rewrite: true });
+  await settingsApply({ ...f.options, rewrite: true });
   const written = writeChoice(f.repo, { 'design.tool': 'figma' });
   assert.equal(written, path.join(f.repo, CONFIG_FILE), 'a new-shape file takes the choice itself');
   const check = spawnSync(process.execPath, [path.join(OWN, 'scripts/project-config.mjs'), '--repo', f.repo, '--check'], { encoding: 'utf8' });
@@ -328,7 +301,7 @@ test('a file that already fails the config check shows that line; the rewrite do
   const f = fixture(t, oldShape({ linearTeam: '<set team name>', issueOnlyLane: { enabled: '<set team name>', ownerPrincipal: '<set owner>' } }));
   const result = await settingsCheck(f.options);
   assert.match(result.text, /файл и сейчас не проходит проверку \(Project config contains unresolved <\.\.\.> placeholder\)/);
-  await settingsApply({ ...f.options, consent: result.consent, rewrite: true });
+  await settingsApply({ ...f.options, rewrite: true });
   assert.deepEqual(f.read().issueOnlyLane, { enabled: '<set team name>', ownerPrincipal: '<set owner>' });
 });
 
@@ -390,10 +363,8 @@ test('MONO-1228: without --host the check takes the chat that runs it, whatever 
   }
 });
 
-test('every entry point with a person runs the check (U16)', () => {
+test('settings-check reference documents explicit on-demand check', () => {
   assert.match(fs.readFileSync(path.join(OWN, 'references/settings-check.md'), 'utf8'), /`node <pack-root>\/scripts\/settings-check\.mjs --repo /);
-  for (const skill of ['orchestrator', 'idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff', 'implementation'])
-    assert.match(fs.readFileSync(path.join(OWN, 'skills', skill, 'SKILL.md'), 'utf8'), /scripts\/settings-check\.mjs|references\/settings-check\.md/, skill);
 });
 
 test('U10: an unreadable Codex inventory or a failed process probe is a wait, never a pass', t => {
@@ -411,7 +382,7 @@ test('U10: an unreadable Codex inventory or a failed process probe is a wait, ne
   assert.match(readersState({ repo: f.repo, config: f.read(), home: f.home, env: f.env, host: f.host, root: f.options.root }).waits.join('\n'), /список открытых сессий неполный/);
 });
 
-test('round 2: foreign choice fields, a «нет» after the show, a null choices file and the installed claude.exe', async t => {
+test('round 2: foreign choice fields, a null choices file and the installed claude.exe', async t => {
   // A choices field the pack never writes (who approves issues) is not moved silently.
   const f = fixture(t);
   fs.writeFileSync(path.join(f.repo, CHOICES_FILE), JSON.stringify({ issueOnlyLane: { ownerPrincipal: '00000000-0000-4000-8000-000000000002' } }));
@@ -422,10 +393,6 @@ test('round 2: foreign choice fields, a «нет» after the show, a null choice
   fs.writeFileSync(path.join(f.repo, CHOICES_FILE), JSON.stringify({ design: { tool: 'wonder' } }));
   const shown = await settingsCheck(f.options);
   assert.match(shown.text, /удалить его: design\.tool = "wonder"/);
-  // A «нет» recorded after the show closes the earlier apply command.
-  settingsRefuse({ repo: f.repo, offers: ['rewrite'], env: f.env });
-  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, rewrite: true }), error => error.code === 'SHOW_AGAIN');
-  assert.equal(isOldShape(f.read()), true);
   // A choices file holding JSON null is a present, invalid file: never deleted.
   const g = fixture(t);
   fs.writeFileSync(path.join(g.repo, CHOICES_FILE), 'null');
@@ -567,7 +534,7 @@ test('Greptile checks both protection endpoints on a default branch containing a
   const f = greptileProduct(t);
   f.branch.name = 'release/main';
   const shown = await settingsCheck(f.options);
-  assert.ok(greptileOffer(shown)?.branchConsent);
+  assert.equal(greptileOffer(shown)?.onDemandAvailable, true);
   assert.ok(f.branch.calls.some(args => args[3] === 'repos/darkdepot/mono/branches/release%2Fmain/protection'));
   assert.ok(f.branch.calls.some(args => args[3] === 'repos/darkdepot/mono/rules/branches/release%2Fmain'));
 });
@@ -578,27 +545,26 @@ const demand = { mode: 'on-demand', audience: 'internal', securityReview: 'on' }
 
 test('Greptile offer checks the running pack and every reader, including unfinished attempts, before show and apply', async t => {
   const f = greptileProduct(t), bytes = f.bytes();
-  assert.ok(greptileOffer(await settingsCheck({ ...f.options, packRoot: OWN }))?.branchConsent, 'the shipped pack offers on-demand');
-  const shown = await settingsCheck(f.options);
+  assert.equal(greptileOffer(await settingsCheck({ ...f.options, packRoot: OWN }))?.onDemandAvailable, true, 'the shipped pack offers on-demand');
   const partialRoot = path.join(f.tmp, 'partial-greptile-pack');
   fs.mkdirSync(path.join(partialRoot, 'scripts'), { recursive: true });
   fs.writeFileSync(path.join(partialRoot, 'VERSION'), '0.63.0\n');
   fs.writeFileSync(path.join(partialRoot, 'scripts/settings-defaults.json'), JSON.stringify({ ...defaults, greptileModes: ['none', 'own'] }));
   f.world.installs[0].installPath = partialRoot;
   assert.equal(greptileOffer(await settingsCheck(f.options)), undefined);
-  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, greptile: none }), { code: 'WAIT' });
+  await assert.rejects(settingsApply({ ...f.options, greptile: none }), { code: 'WAIT' });
   f.world.installs[0].installPath = f.packRoot;
   fs.mkdirSync(f.options.root, { recursive: true });
   fs.writeFileSync(path.join(f.options.root, 'workers.json'), JSON.stringify({
     'FIX-1': { issue: 'FIX-1', attempt: 1, packRoot: partialRoot, packVersion: 'partial' },
   }));
   assert.equal(greptileOffer(await settingsCheck(f.options)), undefined);
-  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, greptile: none }), { code: 'WAIT' });
+  await assert.rejects(settingsApply({ ...f.options, greptile: none }), { code: 'WAIT' });
   f.world.attempts['FIX-1'] = 'landed';
   f.setModes(['none', 'own']);
   const partial = await settingsCheck(f.options);
   assert.equal(greptileOffer(partial), undefined);
-  await assert.rejects(settingsApply({ ...f.options, consent: partial.consent, greptile: none }), { code: 'WAIT' });
+  await assert.rejects(settingsApply({ ...f.options, greptile: none }), { code: 'WAIT' });
   assert.equal(f.bytes(), bytes);
 });
 
@@ -609,10 +575,9 @@ test('Greptile none persists in the main file despite an existing choices file a
   const shown = await settingsCheck(f.options);
   assert.ok(greptileOffer(shown));
   assert.match(shown.text, /--greptile none/);
-  await settingsApply({ ...f.options, consent: shown.consent, greptile: none });
+  await settingsApply({ ...f.options, greptile: none });
   assert.deepEqual(f.read().orchestration.ship.greptile, none);
   assert.equal(fs.readFileSync(choices, 'utf8'), choicesBytes);
-  assert.equal(fs.existsSync(path.join(f.state, REFUSALS_FILE)), false);
   assert.equal(fs.existsSync(path.join(f.repo, '.greptile')), false);
   fs.writeFileSync(path.join(f.packRoot, 'VERSION'), '0.99.1\n');
   assert.equal(greptileOffer(await settingsCheck(f.options)), undefined);
@@ -627,7 +592,7 @@ test('Greptile own records the audience and security choice when branch rules ar
   assert.match(shown.text, /Security Review/);
   assert.match(shown.text, /правила.*не удалось прочитать|не удалось прочитать.*правила/i);
   assert.doesNotMatch(shown.text, /--greptile on-demand/);
-  await settingsApply({ ...f.options, consent: shown.consent, greptile: own });
+  await settingsApply({ ...f.options, greptile: own });
   assert.deepEqual(f.read().orchestration.ship.greptile, own);
   assert.equal(fs.existsSync(path.join(f.repo, '.greptile')), false);
 });
@@ -637,21 +602,20 @@ test('Greptile on-demand applies with the live branch-rule shape and changes onl
   const greptileBefore = { autoReview: { opened: true }, rules: [{ path: 'scripts/', message: 'Keep' }], enabled: true };
   fs.mkdirSync(path.dirname(file));
   fs.writeFileSync(file, JSON.stringify(greptileBefore));
-  const shown = await settingsCheck(f.options), branchConsent = greptileOffer(shown)?.branchConsent;
-  assert.ok(branchConsent);
+  const shown = await settingsCheck(f.options);
+  assert.equal(greptileOffer(shown)?.onDemandAvailable, true);
   assert.match(shown.text, /--greptile on-demand/);
-  await settingsApply({ ...f.options, consent: shown.consent, greptile: demand, branchConsent });
+  assert.doesNotMatch(shown.text, /--branch-consent/);
+  await settingsApply({ ...f.options, greptile: demand });
   assert.deepEqual(f.read().orchestration.ship.greptile, demand);
   assert.deepEqual(JSON.parse(fs.readFileSync(file)), { ...greptileBefore, autoReview: [] });
   assert.equal(f.branch.calls.filter(args => args[3]?.endsWith('/protection')).length, 2);
   assert.equal(f.branch.calls.filter(args => args[3]?.includes('/rules/branches/')).length, 2);
 });
 
-test('Greptile on-demand rejects required checks, unreadable rules and changes between show and apply', async t => {
+test('Greptile on-demand rejects required checks and unreadable rules on apply', async t => {
   const f = greptileProduct(t), bytes = f.bytes(), file = path.join(f.repo, '.greptile', 'config.json');
-  const shown = await settingsCheck(f.options), branchConsent = greptileOffer(shown)?.branchConsent;
-  assert.ok(branchConsent);
-  const apply = () => settingsApply({ ...f.options, consent: shown.consent, greptile: demand, branchConsent });
+  const apply = () => settingsApply({ ...f.options, greptile: demand });
   const assertUntouched = () => { assert.equal(f.bytes(), bytes); assert.equal(fs.existsSync(file), false); };
   const classic = { url: 'https://api.github.com/repos/darkdepot/mono/branches/main/protection',
     required_status_checks: { contexts: [], checks: [{ context: 'Greptile Review', app_id: 41 }] } };
@@ -666,9 +630,6 @@ test('Greptile on-demand rejects required checks, unreadable rules and changes b
   assert.match((await settingsCheck(f.options)).text, /обязательн.*Greptile Review/);
   await assert.rejects(apply(), { code: 'SHOW_AGAIN' });
   assertUntouched();
-  f.branch.rules = [...liveRules.effectiveRules, { type: 'creation', ruleset_id: 99 }];
-  await assert.rejects(apply(), { code: 'SHOW_AGAIN' });
-  assertUntouched();
   f.branch.unreadable = true;
   await assert.rejects(apply(), { code: 'SHOW_AGAIN' });
   assertUntouched();
@@ -679,7 +640,6 @@ const chooseQa = f => settingsChoose({ ...f.options, values: { 'models.roles.qa'
 
 test('MONO-581: startup checks the effective route family for each requested role', async t => {
   const f = fixture(t, { models: { roles: { 'worker-default': { effort: 'invalid' } } } });
-  settingsRefuse({ ...f.options, offers: ['rewrite'] });
   const choices = path.join(f.repo, CHOICES_FILE);
   const read = () => settingsCheck({ ...f.options, sessionHost: 'codex', roles: ['qa'] });
   fs.writeFileSync(choices, JSON.stringify({ models: { roles: { qa: { engine: 'claude', model: oldGpt, effort: 'high' } } } }));
@@ -729,7 +689,7 @@ test('MONO-645 / MONO-1484: rewrite succeeds without legacy orchestration.transp
     fs.writeFileSync(path.join(fix.repo, CHOICES_FILE), priorChoices);
     const shown = await settingsCheck({ ...fix.options, roles: [] });
     assert.equal(rewriteOffer(shown)?.waiting, false);
-    const repaired = await settingsApply({ ...fix.options, consent: shown.consent, rewrite: true });
+    const repaired = await settingsApply({ ...fix.options, rewrite: true });
     assert.equal(repaired.removedChoices, true);
     assert.doesNotMatch(repaired.warnings.join('\n'), /orchestration\.transport/);
   }
@@ -817,7 +777,7 @@ test('MONO-581: rewrite moves a saved model, engine and effort without changing 
   assert.equal(file, path.join(f.repo, CHOICES_FILE));
   const shown = await settingsCheck(f.options);
   assert.equal(rewriteOffer(shown)?.waiting, false, shown.errors.join('\n'));
-  await settingsApply({ ...f.options, consent: shown.consent, rewrite: true });
+  await settingsApply({ ...f.options, rewrite: true });
   assert.deepEqual(f.read().models.roles.qa, gptQa);
   assert.equal(fs.existsSync(file), false);
 });
@@ -830,15 +790,14 @@ test('MONO-711: rewrite preserves existing Claude route errors', async t => {
   for (const role of Object.keys(roles)) {
     assert.match(check.errors.join('\n'), new RegExp(`${role}: unsupported effort`));
   }
-  await settingsApply({ ...f.options, consent: check.consent, rewrite: true });
+  await settingsApply({ ...f.options, rewrite: true });
   assert.deepEqual(f.read().models.roles, roles);
   assert.deepEqual((await settingsCheck({ ...f.options, roles: Object.keys(roles) })).errors, check.errors);
 });
 
 test('MONO-711: settingsApply requires --rewrite when --greptile is not given', async t => {
   const f = fixture(t);
-  const shown = await settingsCheck({ ...f.options, roles: [] });
-  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent }), /nothing to apply: --rewrite/);
+  await assert.rejects(settingsApply({ ...f.options }), /nothing to apply: --rewrite/);
 });
 
 test('MONO-581 U12: a stage role waits for every installed reader, even one already supporting fullSet', async t => {
@@ -882,9 +841,8 @@ test('AE2: save a Claude review pair and second voice with warnings, even with a
 
 test('MONO-581 ship: a scoped startup check still reports an invalid models section', async t => {
   const f = fixture(t, { models: { roles: {}, pairingAccepted: {} } });
-  settingsRefuse({ ...f.options, offers: ['rewrite'] });
   const result = await settingsCheck({ ...f.options, roles: ['qa'] });
-  assert.deepEqual(result.errors, ['models: pairingAccepted must be an array']);
+  assert.ok(result.errors.includes('models: pairingAccepted must be an array'), result.errors.join('\n'));
 });
 
 test('MONO-711: a local terminal recipe allows GPT selection before origin/main allows QA launch', async t => {
@@ -915,7 +873,7 @@ test('MONO-711: a local terminal recipe allows GPT selection before origin/main 
   });
   const check = await settingsCheck({ ...f.options, roles: ['qa', 'worker-default', 'code-review'] });
   assert.deepEqual(check.errors, []);
-  await settingsApply({ ...f.options, consent: check.consent, rewrite: true });
+  await settingsApply({ ...f.options, rewrite: true });
   assert.equal(f.read().qa.mode, 'terminal');
   assert.equal(fs.existsSync(choices), false);
 });
@@ -937,7 +895,7 @@ test('MONO-978: settingsCheck rejects unknown linearEstimates.scale and rewrite 
   assert.equal(saved.file, path.join(old.repo, CHOICES_FILE));
   const check = await settingsCheck(old.options);
   assert.deepEqual(check.errors, []);
-  await settingsApply({ ...old.options, consent: check.consent, rewrite: true });
+  await settingsApply({ ...old.options, rewrite: true });
   assert.deepEqual(old.read().linearEstimates, { scale: 'fibonacci' });
   assert.equal(fs.existsSync(path.join(old.repo, CHOICES_FILE)), false);
 });
@@ -950,7 +908,7 @@ test('MONO-1217: the project label scheme and its refusal move from the choices 
     assert.equal(saved.file, path.join(f.repo, CHOICES_FILE));
     const check = await settingsCheck(f.options);
     assert.deepEqual(check.errors, []);
-    await settingsApply({ ...f.options, consent: check.consent, rewrite: true });
+    await settingsApply({ ...f.options, rewrite: true });
     assert.deepEqual(f.read().projectLabels, projectLabels);
     assert.equal(fs.existsSync(path.join(f.repo, CHOICES_FILE)), false);
   }
@@ -1063,7 +1021,7 @@ process.stdout.write(JSON.stringify({ installed: filtered }) + '\\n');
   assert.equal(rewriteOffer(shown)?.waiting, false);
   assert.deepEqual(readCalls(), ['plugin list --marketplace mono-marketplace --json']);
   await assert.rejects(
-    settingsApply({ ...f.options, env: cliOnlyEnv, host, consent: shown.consent, rewrite: true }),
+    settingsApply({ ...f.options, env: cliOnlyEnv, host, rewrite: true }),
     error => error.code === 'WAIT' && /mono@mono-dev/.test(error.message),
   );
   assert.equal(f.bytes(), beforeBytes);

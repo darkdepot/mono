@@ -14,7 +14,7 @@ description: >-
 
 Прочитай, когда:
 - `<корень>/references/places.md`: правила чата назвали среду работы; следуй справке, иначе работай как обычно.
-- `<корень>/references/settings-check.md`: на входе с человеком;
+- `<корень>/references/settings-check.md`: только по явному запросу владельца;
 - `<корень>/references/simplicity.md`: состояния, настройки и экраны без реального случая не берём;
 - `<корень>/references/writing.md`: перед текстом в Linear или GitHub;
 - `references/examples.md`: нужны примеры сообщений;

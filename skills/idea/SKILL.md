@@ -12,7 +12,7 @@ description: >-
 
 Прочитай, когда:
 - `<корень>/references/places.md`: задана среда работы;
-- `<корень>/references/settings-check.md`: на входе с человеком;
+- `<корень>/references/settings-check.md`: только по явному запросу владельца;
 - `<корень>/references/simplicity.md`: перед выбором решения;
 - `references/task.md`: правка на один PR без проекта или находка агента;
 - `references/examples.md`: примеры формулировок, отказа «не стоит» и масштаба;

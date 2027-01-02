@@ -116,7 +116,7 @@ for(const mode of ['another-head','dirty-execution','unversioned'])test(`suite r
  assert.equal(calls,0);
 });
 
-for(const [file,stage] of [['templates/project.md','idea'],['templates/prd.md','discovery'],['templates/issue.md','handoff'],['templates/tech-spec.md','tech-evaluation'],['references/model-policy.md','research'],['references/repair-machine.md','handoff']])test(`consumed ${file} selects ${stage}`,t=>{
+for(const [file,stage] of [['templates/project.md','idea'],['templates/prd.md','discovery'],['templates/issue.md','handoff'],['templates/tech-spec.md','tech-evaluation'],['references/model-policy.md','research'],['references/landing.md','handoff']])test(`consumed ${file} selects ${stage}`,t=>{
  const f=fixture(t);write(path.join(f.dir,file),'changed contract\n');f.commit();assert(f.select().affected.includes(stage));
 });
 
