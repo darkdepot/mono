@@ -6880,3 +6880,151 @@ test('MONO-1520-R2-N4: corrupt old v*.json does not block post-readyAt recovery,
   assert.equal(normal.code, 1, JSON.stringify(normal));
   assert.equal(normal.outcome, 'stopped');
 });
+
+test('MONO-1520-R3: interrupted <0.114.0 install after Claude replacement recovers on <=2 normal runs (Claude-only first/upgrade and Codex-only first)', async t => {
+  const expectedRefusal = 'эта версия работает только с Claude и Codex вместе';
+
+  // Helper: seed an open dead v0.113.1 operation interrupted right after replacing Claude files,
+  // before .codex was created (matching real v0.113.1 SIGKILL mid-install).
+  const seedInterruptedOldClaude = (f, { priorReadyRaw = null, priorVer = null } = {}) => {
+    const claudeDir = f.profiles[0];
+    const v1131 = f.releases['v0.113.1'];
+    const dest = path.join(claudeDir, 'plugins/cache/mono-marketplace/mono/0.113.1');
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    cloneTree(v1131.folder, dest);
+    atomicJson(path.join(claudeDir, 'plugins/installed_plugins.json'), {
+      version: 2,
+      plugins: { 'mono@mono-marketplace': [{ scope: 'user', installPath: dest, version: '0.113.1', gitCommitSha: v1131.sha }] },
+    });
+    const { operation: op } = createOperation(f.root, {
+      tag: 'v0.113.1', version: '0.113.1', sha: v1131.sha, mode: 'work',
+      productsRoot: path.dirname(f.root), profiles: ['claude'], bootUuid: 'TEST-BOOT',
+      installer: { pid: 999999, procStart: 'dead', processGroup: 999999 }, home: f.home,
+    });
+    updateOperation(f.root, op.id, draft => {
+      draft.phase = 'replace';
+      draft.startedReplacement = true;
+      draft.previousPublicationNumber = priorVer ? 1 : 0;
+      draft.preOpReadySha256 = priorReadyRaw ? createHash('sha256').update(priorReadyRaw).digest('hex') : null;
+    });
+    const prevEntry = priorVer
+      ? { tag: `v${priorVer}`, version: priorVer, sha: f.releases[`v${priorVer}`].sha, folders: [path.join(claudeDir, 'plugins/cache/mono-marketplace/mono', priorVer)] }
+      : null;
+    const settingsFile = path.join(claudeDir, 'settings.json');
+    const knownFile = path.join(claudeDir, 'plugins/known_marketplaces.json');
+    const readEntry = (file, key) => {
+      if (!fs.existsSync(file)) return { exists: false, hadContainer: false, hadEntry: false, entry: null };
+      const parsed = read(file);
+      const box = key ? parsed[key] : parsed;
+      const entry = box?.['mono-marketplace'] ?? null;
+      return { exists: true, hadContainer: Boolean(box), hadEntry: Boolean(entry), entry };
+    };
+    const placeRec = {
+      kind: 'claude', place: claudeDir, existed: Boolean(priorVer), previous: prevEntry,
+      profileRecords: [
+        { file: settingsFile, settings: true, ...readEntry(settingsFile, 'extraKnownMarketplaces') },
+        { file: knownFile, settings: false, ...readEntry(knownFile, null) },
+      ],
+    };
+    const installDir = path.join(f.root, 'landing/install');
+    const snapshotFile = path.join(f.root, 'control.json.pre-update-0.113.1');
+    atomicJson(snapshotFile, { state: 'idle' });
+    atomicJson(path.join(installDir, 'v0.113.1.json'), {
+      tag: 'v0.113.1', sha: v1131.sha, version: '0.113.1', createdAt: new Date().toISOString(), snapshot: snapshotFile, places: [placeRec],
+    });
+    atomicJson(path.join(installDir, 'v0.113.1.progress.json'), {
+      phase: 'install', operationId: op.id, pauseActive: false, removedPlaces: [],
+      intents: [{ place: claudeDir, action: 'install', phase: 'install', tag: 'v0.113.1', pinning: true, pinnedTags: ['v0.113.1'], result: { kind: 'claude', place: claudeDir, verified: true } }],
+      workbench: {
+        previous: priorReadyRaw, productRoot: f.product, places: [placeRec], retained: [],
+        agents: [{ name: 'claude', dir: claudeDir, agents: path.join(claudeDir, 'agents'), identity: null }],
+        initialAgents: [{ name: 'claude', dir: claudeDir, agents: path.join(claudeDir, 'agents'), identity: null }],
+        created: [], rolesOnly: false, codex: f.env.CODEX_HOME, codexOutsideWorkbench: true, codexDeferred: true, intentOffset: 0,
+      },
+    });
+    return op;
+  };
+
+  // (a) Claude-only first install: interrupted v0.113.1 -> v1.3.0 succeeds within 2 normal runs.
+  {
+    const f = workbenchFixture(t);
+    for (const dir of f.profiles) fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(f.env.CODEX_HOME, { recursive: true, force: true });
+    fs.rmSync(path.join(f.bin, 'codex'), { force: true });
+    f.env.PATH = pathWithoutRealAgents(f.bin);
+    addRelease(f, '0.113.1');
+    addRelease(f, '1.3.0');
+    seedInterruptedOldClaude(f);
+
+    let res = await f.run({ tag: 'v1.3.0', isPidAlive: () => false });
+    if (res.code !== 0) {
+      assert.equal(readOperation(f.root), null, 'first attempt must close stale v0.113.1 op');
+      res = await f.run({ tag: 'v1.3.0', isPidAlive: () => false });
+    }
+    assert.equal(res.code, 0, JSON.stringify(res));
+    assert.equal(res.outcome, 'installed');
+    assert.equal(read(f.ready).version, '1.3.0');
+    assert.equal(readCurrentRelease(defaultReleasesRoot(f.home))?.version, '1.3.0');
+    assert.equal(readOperation(f.root), null);
+    assert.equal(fs.existsSync(f.env.CODEX_HOME), false);
+    // Direct request for v0.113.1 still refuses before writes.
+    const direct = await f.run({ tag: 'v0.113.1' });
+    assert.equal(direct.code, 1);
+    assert.equal(direct.reason, expectedRefusal);
+    assert.equal(read(f.ready).version, '1.3.0');
+  }
+
+  // (b) Claude-only upgrade: v1.2.0 -> interrupted v0.113.1 -> v1.3.0 recovers in 1 run, keeping working version intact.
+  {
+    const f = workbenchFixture(t);
+    fs.rmSync(f.profiles[1], { recursive: true, force: true });
+    fs.rmSync(f.env.CODEX_HOME, { recursive: true, force: true });
+    fs.rmSync(path.join(f.bin, 'codex'), { force: true });
+    f.env.PATH = pathWithoutRealAgents(f.bin);
+    assert.equal((await f.run({ tag: 'v1.2.0' })).outcome, 'installed');
+    addRelease(f, '0.113.1');
+    addRelease(f, '1.3.0');
+    seedInterruptedOldClaude(f, { priorReadyRaw: fs.readFileSync(f.ready, 'utf8'), priorVer: '1.2.0' });
+
+    const res = await f.run({ tag: 'v1.3.0', isPidAlive: () => false });
+    assert.equal(res.code, 0, JSON.stringify(res));
+    assert.equal(res.outcome, 'installed');
+    assert.equal(read(f.ready).version, '1.3.0');
+    assert.equal(readCurrentRelease(defaultReleasesRoot(f.home))?.version, '1.3.0');
+    assert.equal(readOperation(f.root), null);
+    assert.equal(fs.existsSync(f.env.CODEX_HOME), false);
+  }
+
+  // (c) Codex-only first install: failed v0.113.1 repairReset record does not block v1.3.0 or subsequent v1.4.0.
+  {
+    const f = workbenchFixture(t);
+    for (const dir of f.profiles) fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(f.env.CODEX_HOME, { recursive: true, force: true });
+    fs.rmSync(path.join(f.bin, 'claude'), { force: true });
+    f.env.PATH = pathWithoutRealAgents(f.bin);
+    addRelease(f, '0.113.1');
+    addRelease(f, '1.3.0');
+    addRelease(f, '1.4.0');
+    const installDir = path.join(f.root, 'landing/install');
+    const claudeDir = path.join(f.home, '.claude');
+    atomicJson(path.join(installDir, 'v0.113.1.json'), {
+      tag: 'v0.113.1', sha: f.releases['v0.113.1'].sha, version: '0.113.1', createdAt: new Date().toISOString(),
+      places: [{ kind: 'claude', place: claudeDir, existed: false, previous: null }],
+    });
+    atomicJson(path.join(installDir, 'v0.113.1.progress.json'), {
+      phase: 'install', pauseActive: false, removedPlaces: [],
+      intents: [{ place: claudeDir, action: 'install', phase: 'install', tag: 'v0.113.1', pinning: false, pinnedTags: [], error: 'spawnSync claude ENOENT' }],
+      workbench: { previous: null, active: null, repairReset: true, places: [{ kind: 'claude', place: claudeDir, existed: false, previous: null }], created: [], codex: f.env.CODEX_HOME },
+    });
+
+    const r1 = await f.run({ tag: 'v1.3.0' });
+    assert.equal(r1.code, 0, JSON.stringify(r1));
+    assert.equal(r1.outcome, 'installed');
+    const r2 = await f.run({ tag: 'v1.4.0' });
+    assert.equal(r2.code, 0, JSON.stringify(r2));
+    assert.equal(r2.outcome, 'installed');
+    assert.equal(read(f.ready).version, '1.4.0');
+    assert.equal(readCurrentRelease(defaultReleasesRoot(f.home))?.version, '1.4.0');
+    assert.equal(fs.existsSync(claudeDir), false);
+  }
+});

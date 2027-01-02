@@ -1329,7 +1329,13 @@ function readInstallJournalState(root, home, {
     const prog = record.tag === activeTag && activeProgress
       ? activeProgress
       : optional(path.join(installDir, `${record.tag}.progress.json`), null);
-    if (prog?.notInstalled) {
+    const failedEmptyOldInstall = Boolean(
+      prog?.workbench?.repairReset && (!prog?.outcome || prog.outcome === 'superseded') &&
+      !prog?.workbench?.active && !prog?.workbench?.previous &&
+      record.version && isOlderVersion(record.version, ONE_AGENT_MIN_VERSION) &&
+      !(record.places ?? []).some(p => p?.place && fs.existsSync(p.place)),
+    );
+    if (prog?.notInstalled || failedEmptyOldInstall) {
       if (Array.isArray(prog.removedPlaces)) retired.push(...prog.removedPlaces);
       continue;
     }
@@ -2322,7 +2328,7 @@ async function installMultiPlace(input, overrides = {}) {
       if (!places.length && !deferredCodexPlaces.length) {
         throw new Error('не осталось ни одного места установки: нельзя исключить все доступные агенты');
       }
-      if ((!places.length || !deferredCodexPlaces.length) && isOlderVersion(expected.version, ONE_AGENT_MIN_VERSION)) {
+      if (!switchedToPriorOp && (!places.length || !deferredCodexPlaces.length) && isOlderVersion(expected.version, ONE_AGENT_MIN_VERSION)) {
         throw new Error(OLD_VERSION_BOTH_AGENTS_REASON);
       }
       if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
@@ -2615,7 +2621,9 @@ async function installMultiPlace(input, overrides = {}) {
         progress.startedPlaces = started.map(({ kind, place, previous }) => ({ kind, place, previous }));
         progress.startedAt = new Date().toISOString();
       }
-      if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== effectiveCodex))
+      const codexMatches = progress.workbench.codex === effectiveCodex ||
+        (switchedToPriorOp && effectiveCodex === null && progress.workbench.codex === activeCodex);
+      if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || !codexMatches))
         throw new Error('Workbench: resume the installation with the original product settings');
       progress.removedPlaces = removed;
       if (wb && !progress.outcome && progress.workbench) {
